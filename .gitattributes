@@ -1,0 +1,18 @@
+# 统一换行符为 LF（2026-09-28 用户决策，彻底解决 Windows CRLF 混战）
+# 文本文件强制 eol=lf：checkout 一律 LF，任何工具都不会再撞行尾不一致
+* text=auto eol=lf
+
+# 二进制文件明确标记，防止被 text 规则误伤
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pyc binary
+*.pyo binary
+*.so binary
+*.dll binary
+*.exe binary
+*.zip binary
+*.gz binary
+*.whl binary

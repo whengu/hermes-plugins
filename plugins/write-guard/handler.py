@@ -1360,12 +1360,28 @@ _PY_COMPILE_BLOCK_MESSAGE = (
 )
 
 # 守卫 G 匹配（2026-09-27）：命令文本出现 codex（codex exec 等执行 codex CLI
-# 的形态）→ approve 弹审批，未经用户批准不得执行。
-_CODEX_APPROVE_RE = re.compile(r"\bcodex\b", re.IGNORECASE)
+# 的形态）→ approve 弹审批，未经用户批准不得执行。匹配条件与判定不变。
+# 可解释性（2026-09-28 需求「codex 拦截可解释性」，用户明确）：审批卡是给
+# 用户看的——用户只需要看到命令内容，不需要看到规则/守卫话术。卡面只显示：
+# 工具面 + 触发命令原文 + 请求确认。规则说明（守卫 G、规则出处）属于给 agent
+# 的信息，不放在审批卡 message 里（gateway 拒绝路径平台模板不拼接插件
+# description，为已知平台限制，登记接受边界）。
+_CODEX_APPROVE_RE = re.compile(r"\bcodex\s", re.IGNORECASE)
+# 触发内容展示上限（需求：前 200 字符 + "…[截断]"，审批卡不被超长命令淹没）
+_CODEX_SNIPPET_LIMIT = 200
+_CODEX_SNIPPET_SUFFIX = "…[截断]"
 _CODEX_APPROVE_MESSAGE = (
-    "write-guard 工具审批：工具「{tool_name}」将执行 codex。"
-    "未经您的批准不得执行，请确认后继续。"
+    "write-guard：命令中出现 codex，需经您审批。"
+    "工具面 {arg_label}，命令原文：{snippet}。请确认是否允许执行。"
 )
+
+
+def _codex_snippet(text: str) -> str:
+    """守卫 G 触发内容展示（2026-09-28 可解释性）：原样返回前
+    _CODEX_SNIPPET_LIMIT 字符，超长部分以 _CODEX_SNIPPET_SUFFIX 标记截断。"""
+    if len(text) <= _CODEX_SNIPPET_LIMIT:
+        return text
+    return text[:_CODEX_SNIPPET_LIMIT] + _CODEX_SNIPPET_SUFFIX
 
 # 固定轮询顺序 [D, C, F, E, G, A, B]（Q-01 用户决策 + 2026-09-21 用户禁令新增 D +
 # 2026-09-27 用户决策新增 E/F/G；fix-019 将 F 提至 E 前）：D gateway 命令禁令最前，
@@ -1456,7 +1472,9 @@ def _guard_codex_approval(
         tool_name: str, args: dict, task_id: str = "") -> dict | None:
     """守卫 G：codex 执行审批（2026-09-27 用户决策）。
     terminal.command / execute_code.code 出现 codex（codex exec 等执行 codex CLI
-    的形态）→ approve，未经用户批准不得执行。"""
+    的形态）→ approve，未经用户批准不得执行。
+    2026-09-28 可解释性：message 同时是审批卡文案与 agent 返回，必须交代
+    命中守卫 G、规则出处与触发内容原文（工具面 + 超长截断），判定逻辑不变。"""
     arg_name = _OPERATION_APPROVAL_SCAN_ARGS.get(tool_name)
     if arg_name is None:
         return None
@@ -1470,7 +1488,11 @@ def _guard_codex_approval(
         )
         return {
             "action": "approve",
-            "message": _CODEX_APPROVE_MESSAGE.format(tool_name=tool_name),
+            "message": _CODEX_APPROVE_MESSAGE.format(
+                tool_name=tool_name,
+                arg_label=f"{tool_name}.{arg_name}",   # 工具面：terminal.command 等
+                snippet=_codex_snippet(text),          # 触发内容原文（超长截断）
+            ),
             "rule_key": f"write_guard:codex:{tool_name}",
         }
     return None

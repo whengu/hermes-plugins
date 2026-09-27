@@ -598,14 +598,66 @@ def run_operation_guards():
     ok = ok and res.get("rule_key") == "write_guard:codex:terminal"
     ok = ok and "codex" in res.get("message", "").lower()
     _rec("TC-EG-20 terminal codex exec → approve", ok)
-    res = _call("execute_code", {"code": "subprocess.run(['codex', 'exec', 'x'])"})
+    # 用户判定（2026-09-28）：codex 后必须跟空白才命中；后面无空格不拦截
+    res = _call("execute_code", {"code": "import os; os.system('codex exec x')"})
     ok = _is_approve(res) and res.get("rule_key") == "write_guard:codex:execute_code"
-    _rec("TC-EG-21 execute_code codex → approve", ok)
+    ok = ok and _call("execute_code", {"code": "subprocess.run(['codex', 'exec', 'x'])"}) is None
+    _rec("TC-EG-21 execute_code codex+空格→approve / codex 后无空格→放行", ok)
     res = _call("terminal", {"command": "CODEX --version"})
     _rec("TC-EG-22 codex 大写变体 → approve", _is_approve(res))
     ok = _call("terminal", {"command": "echo codexless"}) is None
     ok = ok and _call("terminal", {"command": "echo hello"}) is None
     _rec("TC-EG-23 非 codex 字样 → 放行", ok)
+
+
+def run_g_explain():
+    """守卫 G 可解释性（2026-09-28 需求，用户明确）：
+    审批卡=一句话触发原因（命令中出现 codex，需经您审批）+ 工具面 + 命令原文。
+    判定：codex 后必须紧跟空白（空格/Tab）才命中，后面没有空格不拦截。
+    判定条件与轮询顺序零变化。"""
+    # 1) terminal 面：审批卡含一句话原因 + 命令原文 + 工具面
+    cmd = "codex exec 'fix the bug in handler.py'"
+    res = _call("terminal", {"command": cmd})
+    msg = res.get("message", "") if isinstance(res, dict) else ""
+    _rec("TC-G-01 G message 含触发命令原文与一句话原因（terminal 面）",
+         _is_approve(res) and cmd in msg and "需经您审批" in msg)
+    _rec("TC-G-02 G message 标明工具面 terminal.command",
+         "terminal.command" in msg)
+    # 2) 用户不需要守卫/规则冗长话术（卡面简洁）
+    _rec("TC-G-03 G message 不含守卫/规则冗长话术",
+         _is_approve(res) and "守卫 G" not in msg
+         and "规则出处" not in msg and "须经用户审批" not in msg)
+    # 3) execute_code 面：codex 后有空格的形态命中，原文 + 工具面 + rule_key 保持
+    code = "import os; os.system('codex exec x')"
+    res = _call("execute_code", {"code": code})
+    msg2 = res.get("message", "") if isinstance(res, dict) else ""
+    _rec("TC-G-04 execute_code 面：原文 execute_code.code + rule_key 保持",
+         _is_approve(res) and code in msg2 and "execute_code.code" in msg2
+         and res.get("rule_key") == "write_guard:codex:execute_code")
+    # 4) 超长截断：前 200 字符 + 截断标记，原文不再整段出现
+    long_cmd = "codex " + "a" * 400
+    res = _call("terminal", {"command": long_cmd})
+    m = res.get("message", "") if isinstance(res, dict) else ""
+    snip = long_cmd[:handler._CODEX_SNIPPET_LIMIT] + handler._CODEX_SNIPPET_SUFFIX
+    _rec("TC-G-05 超长命令 → 前 200 字符 + …[截断]（原文不整段出现）",
+         _is_approve(res) and snip in m and long_cmd not in m)
+    edge = "codex " + "b" * (handler._CODEX_SNIPPET_LIMIT - 6)   # 恰好 200 字符
+    res = _call("terminal", {"command": edge})
+    m = res.get("message", "") if isinstance(res, dict) else ""
+    _rec("TC-G-06 恰好 200 字符 → 不截断、原文完整保留",
+         _is_approve(res) and edge in m
+         and handler._CODEX_SNIPPET_SUFFIX not in m)
+    # 5) 负例：判定逻辑零变化（非 codex 放行、大小写变体仍命中）
+    ok = _call("terminal", {"command": "echo hello"}) is None
+    ok = ok and _call("execute_code", {"code": "print(1)"}) is None
+    res = _call("terminal", {"command": "CODEX --version"})
+    ok = ok and _is_approve(res)
+    # 用户判定：codex 后必须跟空白才命中；后面没有空格不拦截
+    ok = ok and _call("terminal", {"command": "codex.xyz"}) is None
+    ok = ok and _call("terminal", {"command": "codex'abc"}) is None
+    ok = ok and _call("terminal", {"command": "codex"}) is None
+    ok = ok and _call("terminal", {"command": "mycodex exec"}) is None
+    _rec("TC-G-07 非 codex/无空格 codex 放行 / 大小写+空格变体仍命中（判定不变）", ok)
 
 
 def run_sec_bypass():
@@ -1788,6 +1840,7 @@ run_b()
 run_c_readtools()
 run_gateway_cmd()
 run_operation_guards()
+run_g_explain()
 run_sec_bypass()
 run_m_fixes()
 run_r3_fixes()

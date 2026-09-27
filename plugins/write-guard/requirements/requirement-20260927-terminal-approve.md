@@ -14,10 +14,22 @@ terminal 工具（command 参数）与 execute_code 工具（code 参数）的�
 | 文本中出现 py_compile（如 python -m py_compile 等形态） | **block（直接阻止，不弹审批）**，此工具被用户禁用 |
 | 文本中出现 codex（如 codex exec 等执行 codex CLI 的形态） | **approve（弹审批）**，未经用户批准不得执行 |
 
-## 当前实现状态（2026-09-27 首轮实现，有 3 处不符需修复）
-1. 守卫 E 动词不全：当前只匹配 gateway+restart，缺 start/run/install/stop
-2. 守卫 F 处置错误：当前 py_compile 是 approve，需求是 block（直接阻止）
-3. 守卫 G 缺失：codex 审批完全未实现
+## codex 拦截可解释性（2026-09-28 用户要求，本轮唯一需求）
+
+只针对 codex 拦截（守卫 G），其他守卫一概不动：
+
+1. **给用户的审批卡消息**：G 的 approve message 必须附上**触发的命令原文**（terminal.command / execute_code.code 的实际内容）——现状只有"工具「x」将执行 codex"套话，用户看不见要执行什么；超长截断（前 200 字符 + "…[截断]"）。
+   **用户不需要看到规则/守卫话术**——卡面只显示：工具面 + 命令原文 + 请求确认。禁止再出现"命中守卫 G""规则出处"之类给 agent 看的内容。
+2. **给 agent 的返回**：codex 拦截时返回说明命中守卫 G、规则出处（codex 须经用户审批）、触发内容原文——agent 知道为什么被拦（注：gateway 拒绝路径的平台模板不拼接插件 description，为已知平台限制，登记接受边界，不作为本插件缺陷）。
+3. **验收**：测试断言 G 的 message 含命令关键片段、**不含"守卫 G"/"规则"话术**；agent 返回含守卫标识与原因。
+
+## 当前实现状态（2026-09-27 首轮实现）
+以下 3 处已在 2026-09-27 修复完成（fix-019，生产 version 1.4.1，审查 PASS），**本轮不涉及、不要再动**：
+1. 守卫 E 动词不全（已修复）
+2. 守卫 F 处置错误（已修复）
+3. 守卫 G 缺失（已实现）
+
+**本轮唯一待办**：上方「codex 拦截可解释性」章节的 3 条。
 
 ## 约束
 - 现有守卫行为保持不变：hermes gateway restart/run/start 直接拦截（block）、临时目录拦截、配置写保护、记忆写保护。
