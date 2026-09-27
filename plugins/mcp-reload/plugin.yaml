@@ -1,0 +1,10 @@
+name: mcp-reload
+version: 1.0.0
+description: >
+  会话开始（on_session_start）与上下文压缩后（post_auxiliary_call, aux_task=compression）
+  自动强制重载 MCP 工具表（shutdown + discover + refresh 强制路径，非幂等），
+  确保注册表与服务端一致，无需重启 gateway。重载在后台线程执行，不阻塞会话流程；
+  按 session_id 去抖，避免压缩重试时重复触发。
+provides_hooks:
+  - on_session_start
+  - post_auxiliary_call

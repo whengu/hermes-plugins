@@ -1,13 +1,13 @@
 """write-guard handler 单元测试：真实调用 handler._scan / on_pre_tool_call。
 
-运行：python D:/myagent/workspace/write-guard/test_handler.py
+运行：python D:/myagent/workspace/project/hermes-plugins/plugins/write-guard/test_handler.py
 只读测试（无磁盘写入），全部断言通过输出 ALL PASS，退出码 0。
 """
 
 import importlib.util
 import sys
 
-HANDLER_PATH = r"D:\myagent\workspace\write-guard\handler.py"
+HANDLER_PATH = r"D:\myagent\workspace\project\hermes-plugins\plugins\write-guard\handler.py"
 spec = importlib.util.spec_from_file_location("write_guard_handler", HANDLER_PATH)
 assert spec is not None and spec.loader is not None
 handler = importlib.util.module_from_spec(spec)
@@ -477,7 +477,8 @@ def run_gateway_cmd():
     res = _call("terminal", {"command": "hermes gateway status"})
     _rec("TC-D-07 hermes gateway status → 放行", res is None)
     res = _call("terminal", {"command": "hermes gateway stop"})
-    _rec("TC-D-08 hermes gateway stop → 放行（不在本次禁令内）", res is None)
+    _rec("TC-D-08 hermes gateway stop → approve（D 禁令不含 stop，E 守卫接管弹审批）",
+         _is_approve(res))
     res = _call("terminal", {"command": "hermes gateway --help"})
     _rec("TC-D-09 hermes gateway --help → 放行", res is None)
     # 设计决策：禁令按命令文本匹配，提及禁令动词同样 block（宁可多拦，
@@ -501,19 +502,20 @@ def run_gateway_cmd():
 
 
 def run_operation_guards():
-    """守卫 E/F：Gateway 重启与 py_compile 命令面审批（用户 2026-09-27 决策）。"""
+    """守卫 E/F/G：Gateway 操作审批、py_compile 禁令、codex 审批
+    （用户 2026-09-27 最终口径）。"""
     # E：脚本调用 / PowerShell cmdlet / 顺序 / 内嵌命令文本
     res = _call("terminal", {"command":
         "powershell -ExecutionPolicy Bypass -File D:/scripts/gateway-restart.ps1"})
     ok = _is_approve(res)
-    ok = ok and res.get("rule_key") == "write_guard:gateway_restart:terminal"
-    ok = ok and "Gateway 重启审批" in res.get("message", "")
+    ok = ok and res.get("rule_key") == "write_guard:gateway_op:terminal"
+    ok = ok and "Gateway 操作审批" in res.get("message", "")
     _rec("TC-EF-01 terminal gateway-restart.ps1 → approve", ok)
     res = _call("terminal", {"command": "Restart-Gateway -Force"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_restart:terminal"
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:terminal"
     _rec("TC-EF-02 terminal Restart-Gateway 反序 → approve", ok)
-    res = _call("execute_code", {"code": "subprocess.run(['gateway', 'restart'])"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_restart:execute_code"
+    res = _call("execute_code", {"code": "subprocess.run(['gateway', 'restart']"})
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:execute_code"
     _rec("TC-EF-03 execute_code 内嵌 gateway restart → approve", ok)
     res = _call("terminal", {"command": "hermes gateway restart"})
     ok = _is_block(res) and res.get("message") == handler._GATEWAY_BANNED_MESSAGE
@@ -522,23 +524,88 @@ def run_operation_guards():
     ok = ok and _call("terminal", {"command": "restart nginx"}) is None
     _rec("TC-EF-05 仅 gateway 或仅 restart → 放行", ok)
 
-    # F：python -m py_compile / import / 大小写 / pyright 负例
+    # E（用户最终口径核心条）：gateway 与 start/run/install/stop 任意组合 → approve
+    res = _call("terminal", {"command": "gateway start"})
+    _rec("TC-EG-01 gateway start → approve", _is_approve(res))
+    res = _call("terminal", {"command": "gateway stop"})
+    _rec("TC-EG-02 gateway stop → approve", _is_approve(res))
+    res = _call("terminal", {"command": "gateway run"})
+    _rec("TC-EG-03 gateway run → approve", _is_approve(res))
+    res = _call("terminal", {"command": "gateway install"})
+    _rec("TC-EG-04 gateway install → approve", _is_approve(res))
+    res = _call("terminal", {"command": "stop gateway"})
+    _rec("TC-EG-05 stop 在 gateway 前（反序）→ approve", _is_approve(res))
+    res = _call("terminal", {"command": "run xxx gateway yyy install"})
+    _rec("TC-EG-06 动词分置两端、gateway 居中夹任意内容 → approve", _is_approve(res))
+    res = _call("execute_code", {"code": "subprocess.run(['gateway', 'stop'])"})
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:execute_code"
+    _rec("TC-EG-07 execute_code gateway stop → approve", ok)
+    # D 禁令只含 restart/run/start：hermes gateway install/stop 不被 D 拦，由 E 弹审批
+    res = _call("terminal", {"command": "hermes gateway install"})
+    _rec("TC-EG-08 hermes gateway install → E approve（D 不含 install）", _is_approve(res))
+    res = _call("terminal", {"command": "hermes gateway stop"})
+    _rec("TC-EG-09 hermes gateway stop → E approve（D 不含 stop）", _is_approve(res))
+    res = _call("terminal", {"command": "HERMES GATEWAY STOP"})
+    _rec("TC-EG-10 大小写混写 → approve", _is_approve(res))
+    ok = _call("terminal", {"command": "gateway status"}) is None
+    ok = ok and _call("terminal", {"command": "starting gateway"}) is None
+    ok = ok and _call("terminal", {"command": "gateways restart"}) is None
+    _rec("TC-EG-11 gateway status / starting / gateways（非词边界形态）→ 放行", ok)
+
+    # F（用户最终口径）：py_compile → block（直接阻止，不弹审批）
     res = _call("terminal", {"command": "python -m py_compile handler.py"})
-    ok = _is_approve(res)
-    ok = ok and res.get("rule_key") == "write_guard:py_compile:terminal"
+    ok = _is_block(res)
+    ok = ok and "rule_key" not in res   # block 不进审批门（无 rule_key，与 D 一致）
     ok = ok and "pyright" in res.get("message", "")
-    _rec("TC-EF-06 terminal python -m py_compile → approve", ok)
+    _rec("TC-EF-06 terminal python -m py_compile → block（直接阻止）", ok)
     res = _call("execute_code", {"code": "import py_compile; py_compile.compile('x.py')"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:py_compile:execute_code"
-    _rec("TC-EF-07 execute_code import py_compile → approve", ok)
+    ok = _is_block(res) and "rule_key" not in res and "pyright" in res.get("message", "")
+    _rec("TC-EF-07 execute_code import py_compile → block", ok)
     res = _call("terminal", {"command": "python -m PY_COMPILE x.py"})
-    _rec("TC-EF-08 py_compile 大小写变体 → approve", _is_approve(res))
+    _rec("TC-EF-08 py_compile 大小写变体 → block", _is_block(res))
     ok = _call("terminal", {"command": "pyright handler.py"}) is None
     ok = ok and _call("execute_code", {"code": "print('pyright')"}) is None
-    _rec("TC-EF-09 pyright / 不含 py_compile → 放行", ok)
+    ok = ok and _call("terminal", {"command": "print('use_py_compile_helper')"}) is None
+    _rec("TC-EF-09 pyright / 不含 py_compile / 词内嵌形态 → 放行", ok)
     ok = _call("execute_code", {"code": None}) is None
     ok = ok and _call("terminal", {}) is None
     _rec("TC-EF-10 非字符串/缺参 → 放行", ok)
+
+    # E+F 组合（fix-019）：同时命中 F（py_compile）与 E（gateway+动词）→ F 先命中
+    # block（直接阻止、不弹审批）——与 D 的 block 优先一致（fail-closed）。
+    res = _call("terminal", {"command": "gateway restart; python -m py_compile x.py"})
+    ok = _is_block(res) and "rule_key" not in res
+    ok = ok and res.get("message") == handler._PY_COMPILE_BLOCK_MESSAGE.format(tool_name="terminal")
+    _rec("TC-EF-11 E+F 组合（gateway 动词 + py_compile）→ block（F 先于 E）", ok)
+    res = _call("terminal", {"command": "python -m py_compile x.py; gateway restart"})
+    _rec("TC-EF-12 E+F 段序反转 → 仍 block（与段序无关）", _is_block(res))
+    res = _call("execute_code", {"code": "subprocess.run(['gateway', 'restart']); import py_compile"})
+    ok = _is_block(res) and "rule_key" not in res
+    ok = ok and res.get("message") == handler._PY_COMPILE_BLOCK_MESSAGE.format(tool_name="execute_code")
+    _rec("TC-EF-13 execute_code E+F 组合 → block（F 先于 E）", ok)
+    res = _call("terminal", {"command": "hermes gateway restart; python -m py_compile x.py"})
+    ok = _is_block(res) and res.get("message") == handler._GATEWAY_BANNED_MESSAGE
+    _rec("TC-EF-14 D+F 组合 → D 禁令最先 block（禁令优先于 F）", ok)
+    # 负例对照：E 单独命中仍 approve、F 单独命中仍 block（顺序 swap 零回潮）
+    res = _call("terminal", {"command": "gateway restart"})
+    _rec("TC-EF-15 E 单独命中仍 approve（F 不在场零变化）", _is_approve(res))
+    res = _call("terminal", {"command": "python -m py_compile x.py"})
+    _rec("TC-EF-16 F 单独命中仍 block（E 不在场零变化）", _is_block(res))
+
+    # G（2026-09-27 新增）：codex CLI 执行 → approve
+    res = _call("terminal", {"command": "codex exec 'fix the bug'"})
+    ok = _is_approve(res)
+    ok = ok and res.get("rule_key") == "write_guard:codex:terminal"
+    ok = ok and "codex" in res.get("message", "").lower()
+    _rec("TC-EG-20 terminal codex exec → approve", ok)
+    res = _call("execute_code", {"code": "subprocess.run(['codex', 'exec', 'x'])"})
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:codex:execute_code"
+    _rec("TC-EG-21 execute_code codex → approve", ok)
+    res = _call("terminal", {"command": "CODEX --version"})
+    _rec("TC-EG-22 codex 大写变体 → approve", _is_approve(res))
+    ok = _call("terminal", {"command": "echo codexless"}) is None
+    ok = ok and _call("terminal", {"command": "echo hello"}) is None
+    _rec("TC-EG-23 非 codex 字样 → 放行", ok)
 
 
 def run_sec_bypass():
