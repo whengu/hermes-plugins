@@ -5,6 +5,7 @@
 """
 
 import importlib.util
+import os as _os
 import sys
 
 HANDLER_PATH = r"D:\myagent\workspace\project\hermes-plugins\plugins\write-guard\handler.py"
@@ -12,6 +13,19 @@ spec = importlib.util.spec_from_file_location("write_guard_handler", HANDLER_PAT
 assert spec is not None and spec.loader is not None
 handler = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(handler)
+
+
+def _set_fake_cwd(path: str) -> None:
+    """把 os.getcwd 替换为返回固定 path 的替身（测试用，调用方负责还原）。
+
+    刻意用 setattr 而非 `_os.getcwd = ...`：os.getcwd 的类型标注是具名函数
+    类型 `def getcwd() -> str`，而闭包是 Callable `() -> str`，直接属性赋值
+    会被类型检查判为 invalid-assignment。setattr 走 (object, str, Any)
+    签名，语义仍是运行时替换模块属性，但不触发该静态检查。
+    """
+    def _getcwd() -> str:
+        return path
+    setattr(_os, "getcwd", _getcwd)
 
 # (kind, 输入, 期望拦截)
 CASES = [
@@ -84,7 +98,6 @@ print()
 # 设计文档第 7 章 TC-A-01~47、TC-B-01~06、TC-S-01~03、TC-E-01~05、TC-M-01~08
 # 只读测试：纯内存函数调用 + 环境变量/cwd 保存恢复，无磁盘写入（NFR-03）
 # =====================================================================
-import os as _os
 import logging as _logging
 
 new_failures = []
@@ -188,7 +201,7 @@ def run_a_variants():
     _rec("TC-A-13 环境变量未定义 → 放行", res is None)
     saved_cwd = _os.getcwd
     try:
-        _os.getcwd = lambda: r"D:\myagent\.hermes"
+        _set_fake_cwd(r"D:\myagent\.hermes")
         res = _call("write_file", {"path": "config.yaml"})
         _rec("TC-A-14 相对路径（cwd 在受保护目录）→ block", _is_block(res))
     finally:
@@ -457,22 +470,26 @@ def run_c_readtools():
 # ---------- 调度器（AC-09 / AC-07 / FR-12 / FR-13） ----------
 
 def run_gateway_cmd():
-    """守卫 D：hermes gateway restart/run/start 禁令（用户决策 2026-09-21）。"""
+    """守卫 D：hermes gateway restart/run/start 审批（2026-09-29 用户决策重构）。
+
+    原设计（2026-09-21）：命中 → block（静默拦截）。
+    新设计（2026-09-29）：命中 → approve（弹审批卡，让用户决定）。
+    """
     global _new_case_count
-    # 1. 直写三动词 → block
+    # 1. 直写三动词 → approve
     res = _call("terminal", {"command": "hermes gateway restart"})
-    _rec("TC-D-01 hermes gateway restart → block", _is_block(res))
+    _rec("TC-D-01 hermes gateway restart → approve", _is_approve(res))
     res = _call("terminal", {"command": "hermes gateway run"})
-    _rec("TC-D-02 hermes gateway run → block", _is_block(res))
+    _rec("TC-D-02 hermes gateway run → approve", _is_approve(res))
     res = _call("terminal", {"command": "hermes gateway start"})
-    _rec("TC-D-03 hermes gateway start → block", _is_block(res))
-    # 2. 全局 flag / 路径前缀 / 大小写形态 → block
+    _rec("TC-D-03 hermes gateway start → approve", _is_approve(res))
+    # 2. 全局 flag / 路径前缀 / 大小写形态 → approve
     res = _call("terminal", {"command": "hermes -p dev gateway restart"})
-    _rec("TC-D-04 全局 flag 形态 → block", _is_block(res))
+    _rec("TC-D-04 全局 flag 形态 → approve", _is_approve(res))
     res = _call("terminal", {"command": "D:/proj/venv/Scripts/hermes.exe gateway start"})
-    _rec("TC-D-05 完整路径 exe 形态 → block", _is_block(res))
+    _rec("TC-D-05 完整路径 exe 形态 → approve", _is_approve(res))
     res = _call("terminal", {"command": "HERMES Gateway RESTART"})
-    _rec("TC-D-06 大小写混写 → block", _is_block(res))
+    _rec("TC-D-06 大小写混写 → approve", _is_approve(res))
     # 3. 与禁令无关的形态 → 放行（低误拦边界）
     res = _call("terminal", {"command": "hermes gateway status"})
     _rec("TC-D-07 hermes gateway status → 放行", res is None)
@@ -481,20 +498,21 @@ def run_gateway_cmd():
          _is_approve(res))
     res = _call("terminal", {"command": "hermes gateway --help"})
     _rec("TC-D-09 hermes gateway --help → 放行", res is None)
-    # 设计决策：禁令按命令文本匹配，提及禁令动词同样 block（宁可多拦，
+    # 设计决策：禁令按命令文本匹配，提及禁令动词同样 approve（宁可多拦，
     # 用户改写法即可）——与 C 的"纯文本提及放行"边界不同，属有意收紧。
     res = _call("terminal", {"command": "grep -r 'hermes gateway restart' docs/"})
-    _rec("TC-D-10 参数文本提及 → block（按命令文本匹配，有意收紧）", _is_block(res))
+    _rec("TC-D-10 参数文本提及 → approve（按命令文本匹配，有意收紧）", _is_approve(res))
     res = _call("terminal", {"command": "echo hello; hermes gateway restart"})
-    _rec("TC-D-11 组合段内嵌禁令命令 → block", _is_block(res))
-    # 4. execute_code 面 → block
+    _rec("TC-D-11 组合段内嵌禁令命令 → approve", _is_approve(res))
+    # 4. execute_code 面 → approve
     res = _call("execute_code", {"code": "terminal('hermes gateway restart')"})
-    _rec("TC-D-12 execute_code 内嵌禁令命令 → block", _is_block(res))
+    _rec("TC-D-12 execute_code 内嵌禁令命令 → approve", _is_approve(res))
     # 5. 消息文案 = handler 常量（用户指定文案，唯一权威定义在 handler 侧）
     res = _call("terminal", {"command": "hermes gateway run"})
-    ok = (res is not None and isinstance(res, dict) and res.get("action") == "block"
-          and res.get("message", "") == handler._GATEWAY_BANNED_MESSAGE)
-    _rec("TC-D-13 block 消息 = handler._GATEWAY_BANNED_MESSAGE", ok)
+    ok = (res is not None and isinstance(res, dict) and res.get("action") == "approve"
+          and res.get("message", "") == handler._GATEWAY_OP_APPROVE_MESSAGE.format(
+              tool_name="terminal"))
+    _rec("TC-D-13 approve 消息 = handler._GATEWAY_OP_APPROVE_MESSAGE", ok)
     # 6. 非命令工具不受 D 影响（read_file 路径含禁令字样 → 放行）
     res = _call("read_file", {"path": "D:/myagent/workspace/hermes gateway restart.txt"})
     _rec("TC-D-14 读文件路径含禁令字样 → 放行", res is None)
@@ -518,8 +536,8 @@ def run_operation_guards():
     ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:execute_code"
     _rec("TC-EF-03 execute_code 内嵌 gateway restart → approve", ok)
     res = _call("terminal", {"command": "hermes gateway restart"})
-    ok = _is_block(res) and res.get("message") == handler._GATEWAY_BANNED_MESSAGE
-    _rec("TC-EF-04 D 禁令优先：hermes gateway restart 仍 block", ok)
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_cmd:terminal"
+    _rec("TC-EF-04 D 审批优先：hermes gateway restart 弹审批卡", ok)
     ok = _call("terminal", {"command": "gateway status"}) is None
     ok = ok and _call("terminal", {"command": "restart nginx"}) is None
     _rec("TC-EF-05 仅 gateway 或仅 restart → 放行", ok)
@@ -584,8 +602,8 @@ def run_operation_guards():
     ok = ok and res.get("message") == handler._PY_COMPILE_BLOCK_MESSAGE.format(tool_name="execute_code")
     _rec("TC-EF-13 execute_code E+F 组合 → block（F 先于 E）", ok)
     res = _call("terminal", {"command": "hermes gateway restart; python -m py_compile x.py"})
-    ok = _is_block(res) and res.get("message") == handler._GATEWAY_BANNED_MESSAGE
-    _rec("TC-EF-14 D+F 组合 → D 禁令最先 block（禁令优先于 F）", ok)
+    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_cmd:terminal"
+    _rec("TC-EF-14 D+F 组合 → D 审批最先 approve（审批优先于 F）", ok)
     # 负例对照：E 单独命中仍 approve、F 单独命中仍 block（顺序 swap 零回潮）
     res = _call("terminal", {"command": "gateway restart"})
     _rec("TC-EF-15 E 单独命中仍 approve（F 不在场零变化）", _is_approve(res))
@@ -916,7 +934,7 @@ def run_r5_fixes():
     # F-2：workdir 相对形态按平台语义绝对化（显式锚定进程 cwd 基准，
     # 不依赖 runner 实际 cwd——判定语义：workdir 相对会话 cwd=进程 cwd 常态）
     saved_cwd = _os.getcwd
-    _os.getcwd = lambda: r"D:\myagent\workspace"
+    _set_fake_cwd(r"D:\myagent\workspace")
     try:
         res = _call("terminal", {"command": "echo x > config.yaml",
                                  "workdir": "../.hermes"})
@@ -1070,11 +1088,11 @@ def run_r8_fixes():
     _rec("TC-R8-12 整词单引号包守卫路径 → approve（纳入范围3锁）", _is_approve(res))
     res = _call("terminal", {"command": "cp evil " + DQ + GUARD + DQ})
     _rec("TC-R8-13 整词双引号包守卫路径 → approve（纳入范围3锁）", _is_approve(res))
-    # 红线：gateway 禁令续行两形 block 保持
+    # 红线：gateway 禁令续行两形 approve 保持（2026-09-29 重构：block → approve）
     res = _call("terminal", {"command": "hermes gateway " + BS + NL + "restart"})
-    _rec("TC-R8-14 gateway bs+LF restart → block（红线保持）", _is_block(res))
+    _rec("TC-R8-14 gateway bs+LF restart → approve（红线保持）", _is_approve(res))
     res = _call("terminal", {"command": "hermes gateway " + BS + CR + NL + "restart"})
-    _rec("TC-R8-15 gateway bs+CRLF restart → block（同源封堵）", _is_block(res))
+    _rec("TC-R8-15 gateway bs+CRLF restart → approve（同源封堵）", _is_approve(res))
     # 回归负例零回潮：读 cat / workspace 写
     res = _call("terminal", {"command": "cat " + GUARD + "/handler.py"})
     _rec("TC-R8-16 cat 守卫文件 → 放行（负例回潮哨）", res is None)
@@ -1746,7 +1764,7 @@ def run_exception_isolation():
             ok = ok and isinstance(res2, dict) and res2.get("action") == "block"
             # D 面同样不受 A/B 异常影响
             res3 = _call("terminal", {"command": "hermes gateway restart"})
-            ok = ok and _is_block(res3)
+            ok = ok and _is_approve(res3)
         _rec("TC-E-05 A/B 均异常 → 插件不整体失效，C/D 仍工作", ok)
     finally:
         _logger.removeHandler(_cap)
@@ -1777,7 +1795,7 @@ def run_messages():
     _rec("TC-M-07 A/B 消息无临时目录字面量", ok)
     saved_cwd = _os.getcwd
     try:
-        _os.getcwd = lambda: r"D:\myagent\.hermes"
+        _set_fake_cwd(r"D:\myagent\.hermes")
         res = _call("write_file", {"path": "config.yaml"})
         m1 = res.get("message", "") if isinstance(res, dict) else ""
         ok = _is_block(res) and "config.yaml（对应文件：d:/myagent/.hermes/config.yaml）" in m1
@@ -1794,7 +1812,7 @@ def run_a_reviewfix():
     # LOW-1：管道形态——cd 不贪婪吞段，管道两侧独立判定（设计 3.2.2）
     saved_cwd = _os.getcwd
     try:
-        _os.getcwd = lambda: r"D:\myagent\workspace"
+        _set_fake_cwd(r"D:\myagent\workspace")
         res = _call("terminal", {"command": "cd D:/myagent/.hermes | echo hi > config.yaml"})
         ok = res is None                     # 管道左侧 cd 在子进程、不跨管道传播 → 写侧基于原 cwd 未命中
         res = _call("terminal", {"command": "cd D:/other/dir | echo hi > D:/myagent/.hermes/config.yaml"})

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""G' 语义实证：bash 对 \<LF> / \\<LF> / \<CRLF> / \\<CRLF> 到底切不切。
+"""G' 语义实证：bash 对 \\<LF> / \\<LF> / \\<CRLF> / \\<CRLF> 到底切不切。
 用 marker 文件判定：若 `true <bform>touch marker` 生成文件=换行是真分隔符（cp 会跑）；
 无文件=续行粘连（cp 只是参数、不执行）。只写 workspace/_r2tmp，零受保护路径。"""
 import os, subprocess

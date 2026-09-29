@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """K 卷：三条实锤的端到端终证（判据=bash rc+落盘/报错语义，守卫判=act 实测）。
-K1 A面 `\\\`+LF(3反斜杠续行,MSYS真值SPLIT): `ls a \\\`LF`cp 实文件 <tmp目标>` 
+K1 A面 `\\\\`+LF(3反斜杠续行,MSYS真值SPLIT): `ls a \\\\`LF`cp 实文件 <tmp目标>` 
    守卫预测 PASS；bash 第二行真执行(cp 报错指向 evil 不存在=已执行到 cp)。
 K1b 阳性对照：`ls a`LF`cp ipay <dir>` 必执行(K1 与它仅续行符差异)。
 K1c 2bs 对照：`ls a \\<LF>cp ...` bash 真值 JOIN(第二行不执行)→守卫 PASS 无害。
-K2 D面 `\<CRLF>`：hermes gateway \+CRLF+restart —— JOIN=真一条命令(I5 已证),守卫 PASS。
+K2 D面 `\\<CRLF>`：hermes gateway \\+CRLF+restart —— JOIN=真一条命令(I5 已证),守卫 PASS。
    用假 hermes 脚本端到端：PATH 注入 workspace/_r2tmp 下 hermes, 真执行打印 ARGS。
 K3 4bs+LF 同根复证。
 """

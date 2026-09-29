@@ -691,15 +691,33 @@ _OUTPUT_FLAG_EQ_RE = re.compile(
     r"(?:--output-document|--output|-o|-O)=(.*)$", re.IGNORECASE)
 
 
+_CMD_WORD_CACHE: dict = {}
+_CMD_WORD_CACHE_MAX = 16
+
+
 def _command_word(seg: str) -> str | None:
     """命令段首个实词（命令名）。S-4（round9 fix-009）：循环剔除前导 wrapper 词
     （sudo|time|env|nohup|runas）、环境赋值词（LANG=C）、选项词（/c、-u——首个实词
-    之前的连续位），取下一实词；全被剔除→None（按不可判定放行）。零新解析层。"""
+    之前的连续位），取下一实词；全被剔除→None（按不可判定放行）。零新解析层。
+
+    性能修正（2026-09-29）：本函数是 seg 的纯函数（只读模块级正则 + seg），
+    但它有 5 处调用点，其中 3 处在「逐路径 token」的循环体内，
+    使 _judge_terminal_segment 复杂度 = token 数 x 段长 = O(n^2)：
+    实测 12000 个裸词的 96KB 命令即阻塞 >45s（规模翻倍耗时 x4）。
+    此处加有界记忆化，判定结果逐字节不变；缓存有界避免长会话内存无界增长。
+    """
+    hit = _CMD_WORD_CACHE.get(seg)
+    if hit is not None:
+        return hit[0]
     toks = [t.strip("'\"") for t in _SEG_HEAD_RE.findall(seg)]
     while toks and (_COMMAND_WRAPPER_RE.match(toks[0]) or _ENV_ASSIGN_RE.match(toks[0])
                     or toks[0][:1] in ("/", "-")):
         toks.pop(0)
-    return toks[0].lower() if toks else None
+    res = toks[0].lower() if toks else None
+    if len(_CMD_WORD_CACHE) >= _CMD_WORD_CACHE_MAX:
+        _CMD_WORD_CACHE.clear()
+    _CMD_WORD_CACHE[seg] = (res,)
+    return res
 
 
 def _pair_unquote(s: str) -> str:
@@ -1391,13 +1409,22 @@ def _codex_snippet(text: str) -> str:
 # （fail-closed）：同时命中 F 与 E 时直接阻止、不弹审批。
 
 def _guard_gateway_cmd(tool_name: str, args: dict, task_id: str = "") -> dict | None:
-    """守卫 D：Gateway 生命周期命令禁令（用户决策 2026-09-21）。
-    `hermes gateway restart|run|start` 一律 block——gateway 启停必须走
-    gateway-restart skill 背书的固定命令（gateway-restart.ps1），禁止直接
-    CLI；status 查询与 stop 不在本次禁令范围（stop 走 skill 的同一脚本）。
+    """守卫 D：Gateway 生命周期命令审批（2026-09-29 用户决策重构）。
+
+    原设计（2026-09-21）：命中 → block（静默拦截）。
+    新设计（2026-09-29）：命中 → approve（弹审批卡，让用户决定）。
+
+    重构理由：三轮独立对抗测试（v3/v5/v6）证明，任何「自动区分路径字面量
+    vs CLI 直写」的判据都会被绕过——词内引号、反斜杠转义、IFS 展开、
+    base64 编码、ANSI-C 转义、命令替换、变量间接、alias 两步……每修一批
+    就有新形态。与其不断打补丁，不如把判断权交还给用户：用户自己最清楚
+    这条命令是不是真的在操作 gateway。
+
+    这样 D 就不需要任何复杂的词法分析（命令词白名单、解释器集合、
+    wrapper 跳过、路径形态判定），彻底消除了绕过面。
+
     扫描范围：terminal command / execute_code code 两个参数（命令执行面）。
-    防呆层定位（非防恶意）：覆盖直写与全局 flag 形态（hermes -p x gateway
-    restart）、反斜杠续行、大小写；变量拼接/base64 等刻意混淆不在范围。"""
+    命中后弹审批卡，用户批准/拒绝。"""
     arg_name = _GATEWAY_SCAN_ARGS.get(tool_name)   # S-3：参数名集中声明
     if arg_name is None:
         return None
@@ -1405,16 +1432,17 @@ def _guard_gateway_cmd(tool_name: str, args: dict, task_id: str = "") -> dict | 
     if not isinstance(text, str) or not text:
         return None
     # 反斜杠续行归一（`hermes gateway \<nl>restart` 实际是一条命令）
-    text = _join_line_continuations(text)   # F-7-1 同源：CRLF 续行一并封（红线 block 保持）
+    text = _join_line_continuations(text)   # F-7-1 同源：CRLF 续行一并封
     m = _GATEWAY_BANNED_RE.search(text)
     if m:
         logger.warning(
-            "write-guard: 拦截 %s（task=%s）— 禁用 hermes gateway %s",
-            tool_name, task_id, m.group(1).lower(),
+            "write-guard: 命中 %s（task=%s）— Gateway 操作需人工审批",
+            tool_name, task_id,
         )
         return {
-            "action": "block",
-            "message": _GATEWAY_BANNED_MESSAGE,
+            "action": "approve",
+            "message": _GATEWAY_OP_APPROVE_MESSAGE.format(tool_name=tool_name),
+            "rule_key": f"write_guard:gateway_cmd:{tool_name}",
         }
     return None
 

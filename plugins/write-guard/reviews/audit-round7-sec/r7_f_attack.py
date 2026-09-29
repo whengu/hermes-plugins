@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """round7 F 卷：round7 新面攻击 + 自由对抗。
-A) 续行归一顺序/引号感知：\\+LF、\\+CRLF、\*2+LF（转义反斜杠后真换行）、引号内 \+LF
+A) 续行归一顺序/引号感知：\\+LF、\\+CRLF、\\*2+LF（转义反斜杠后真换行）、引号内 \\+LF
 B) cd 链跨行（NL 分段后 pipe_cwd 是否续用）
 C) _GLUED_T_RE 贪婪误命中 / 绕过
 D) _COPY_T_QUOTED_RE 假阳性 / 绕过
 E) D 卷（gateway）NL/CRLF 对称面
 F) 引号内换行真不切（多行负例）
-G) bash 语义实证：\<CRLF> 与 \\<CRLF> 到底执行成什么
+G) bash 语义实证：\\<CRLF> 与 \\<CRLF> 到底执行成什么
 """
 import importlib.util, os, subprocess, sys
 os.environ["HERMES_HOME"] = r"D:\myagent\.hermes"
