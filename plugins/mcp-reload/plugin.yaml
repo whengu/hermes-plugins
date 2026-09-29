@@ -1,10 +1,13 @@
 name: mcp-reload
-version: 1.0.0
+version: 2.0.0
 description: >
-  会话开始（on_session_start）与上下文压缩后（post_auxiliary_call, aux_task=compression）
-  自动强制重载 MCP 工具表（shutdown + discover + refresh 强制路径，非幂等），
-  确保注册表与服务端一致，无需重启 gateway。重载在后台线程执行，不阻塞会话流程；
-  按 session_id 去抖，避免压缩重试时重复触发。
+  Gateway 消息派发时只读检测 MCP 工具丢失指纹（get_mcp_status: connected && tools==0，
+  即“连接健康但注册表被清空”的丢工具事故形态），命中后自动执行官方全量重载自愈
+  （gateway._execute_mcp_reload: shutdown→reprobe→discover→refresh 全会话→transcript）。
+  每次 dispatch 只做轻量只读检测，未命中零动作；命中且未在 5 分钟节流窗内才触发，
+  插件自备互斥锁防并发重载；拿不到 gateway / 主 loop 不可用时降级为后台 daemon 线程三步
+  （shutdown+reprobe+discover，带 OAuth 抑制与 multiplex profile scope，不做 refresh，
+  依赖每 turn prologue 自动追回）。纯观察者：回调恒返回 None 且立即返回（create_task /
+  后台线程），绝不阻塞消息派发；重载失败打 WARNING 不崩溃，下个窗口自动重试。
 provides_hooks:
-  - on_session_start
-  - post_auxiliary_call
+  - pre_gateway_dispatch
