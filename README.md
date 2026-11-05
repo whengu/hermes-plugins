@@ -89,22 +89,49 @@ profile 被单独打包、迁移或删除目录时容易产生悬空链接。
 
 ## 自检口径（跑什么、看什么）
 
-改插件后按此顺序自检，全绿才允许部署：
+一条命令跑完（**不要**再手敲 `ty check` / `pyright` 裸参数）：
 
-1. `ty check <交付文件>` + `pyright <交付文件>` —— **交付文件指最小同步集**
-   （`__init__.py`、`handler.py`），不含 `_*.py` 一次性验证脚本与 `_archive/`。
-2. `python test_handler.py` 或该插件的 `test_*.py`（无 pytest 依赖，退出码即结论）。
-3. 有真实内核集成验证的插件（agent-core-rules：`python _integration_test.py`）必须跑它，
-   它走内核真实渲染路径，能发现单元层看不见的语义差。
-4. 行尾必须是 LF（本仓库 `.gitattributes` 已定 `* text=auto eol=lf`）。
+```bash
+cd <本仓库>
+python selfcheck.py                # 全部插件的交付文件
+python selfcheck.py write-guard    # 只看某个插件
+```
 
-**不要按目录整体扫描来判定插件好坏**：`_*.py` 与 `_archive/` 是历史排障脚本，
-静态检查基线远高于交付文件，目录级报错数会把交付文件的真实状态埋掉。
-需要看基线时分开统计：`pyright $(ls plugins/<插件名>/*.py | grep -vE '/_|/test_')`。
+`selfcheck.py` 做三件事：① 从 `$HERMES_HOME/installs/*/facts.json` **运行时**解析 hermes
+源码 workspace 与 venv，把检查器配置写到 `.selfcheck/run-<pid>/`（进程隔离，已 gitignore）；
+② 只统计**交付文件**（最小同步集 `__init__.py`/`handler.py`/`provider.py` + `test_*.py` +
+长期维护的 `_integration_test.py`/`_env.py`）；③ 汇总 ty 与 pyright 诊断并给退出码。
 
-已知遗留：`toast-notify`、`searchapi`、`firecrawl-selfhosted` 的**交付文件**仍有静态检查
-报错（属改造前既有，非本次引入；数量请现查，不要引用本文档里的旧数字）。
-修它们会动到在用的搜索/通知代码，需逐插件带测试处理，不要顺手改。
+- 为什么配置不落进仓库：install 目录名是内容哈希，Hermes 升级即变。提交一份写死路径的
+  `pyrightconfig.json`/`ty.toml`，升级后检查器就指向废弃环境并给出**假绿灯**。
+- 为什么不做目录级扫描：`_*.py` 与 `_archive/` 是历史排障脚本，基线远高于交付文件，
+  目录级报错数会把交付文件的真实状态埋掉。需要看历史脚本基线时自行分开统计。
+- 环境解析失败时脚本**直接失败退出**（多份 `facts.json` 不猜、不挑 mtime 最新的）。
+  宁可不出结果，也不给假绿灯。
+
+**`selfcheck.py` 不覆盖的两件事，必须另外做**：
+
+1. 跑该插件的测试：`python test_handler.py` 或它的 `test_*.py`（本仓库约定不依赖 pytest，
+   退出码即结论）。静态检查干净 ≠ 行为正确。
+2. 行尾必须是 LF（`.gitattributes` 已定 `* text=auto eol=lf`）。现查方式：
+   `python -c "import sys;print(open(sys.argv[1],'rb').read().count(b'\r'))" <文件>`，应为 0。
+   有真实内核集成验证的插件（agent-core-rules）还要跑 `_integration_test.py`，它走内核真实
+   渲染路径，能发现单元层看不见的语义差。
+
+**残余诊断的定性口径**（看到报错先分类，不要直接改代码迁就检查器）：
+
+| 类别 | 特征 | 正确处置 |
+|------|------|----------|
+| 真缺陷 | 模块解析得到、**成员解析不到**（`has no member` / `not a known attribute`），或多处 Optional 收窄失效 | 必须修。这类正是"上游重构后插件静默损坏"的形状 |
+| 检查器盲区 | 同级/运行时注入的模块解析不到，但目标文件确实在仓库里 | 修 `selfcheck.py` 的搜索路径，不改业务代码 |
+| 测试替身越界 | 测试给内核私有属性赋值被判不匹配 | 按内核真实契约定型，或 `setattr` + 注释写明有意越界；禁止 `type: ignore`/`cast` |
+| 环境缺依赖 | `Cannot resolve imported module 'X'` 且 X 是未装进该 venv 的第三方包 | 属环境事实，装包需另批；不要靠放行清单静音 |
+
+**不要预先写放行清单**（ty 的 `allowed-unresolved-imports`）：真缺陷恰恰是靠"模块解析得到、
+成员解析不到"暴露的，放行清单会把"上游模块被删"这类未来漂移一并静音掉。
+
+残余诊断数量与涉及插件**一律现查**（`python selfcheck.py` 的输出即结论），不要引用本文档
+里的历史数字。修某个在用插件（搜索/通知类）前务必带测试处理，不要顺手改。
 
 ## 已移除
 

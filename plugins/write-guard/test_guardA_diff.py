@@ -5,6 +5,7 @@
 """
 import importlib.machinery
 import importlib.util
+import os
 import sys
 
 DEV = r"D:\myagent\workspace\project\hermes-plugins\plugins\write-guard"
@@ -14,13 +15,36 @@ def load(path, name):
     # .bak 文件无 .py 后缀，需显式指定 SourceFileLoader
     loader = importlib.machinery.SourceFileLoader(name, path)
     spec = importlib.util.spec_from_loader(name, loader)
+    # spec 可能为 None（路径错、文件不可读）：不判空就直接用，静态检查会报 Optional
+    # 成员访问，而且真出问题时抛的是看不懂的 AttributeError。
+    assert spec is not None, f"无法加载 {path}"
     m = importlib.util.module_from_spec(spec)
     sys.modules[name] = m
     loader.exec_module(m)
     return m
 
 
-OLD = load(DEV + r"\handler.py.bak.20260929-151534", "h_old")
+# 差分基线是那次守卫 A 修复的"修复前"备份，属于历史工件，不在版本库里。
+# 备份缺失时本脚本没有任何可比对象——但绝不能把"没得比"当成"逐条一致"：
+# 打印显式 SKIP 横幅说明原因后以 0 退出。
+# 退出码语义（README 口径：退出码即结论）：0 = 逐条一致，或基线缺失而 SKIP；
+# 1 = 差分不一致（守卫行为漂移）。本脚本的运行不进自动门禁（selfcheck.py
+# 只做 ty/pyright 静态检查，不执行测试脚本），"不准静默当通过"由输出的
+# 显式 SKIP 横幅与结论行满足。
+OLD_BAK = DEV + r"\handler.py.bak.20260929-151534"
+if not os.path.isfile(OLD_BAK):
+    print("=" * 76)
+    print("SKIP —— 守卫 A 差分验证未执行（不是通过）")
+    print(f"缺失的基线备份: {OLD_BAK}")
+    print("本脚本需加载该'修复前'历史备份与当前 handler.py 逐条比对；备份不存在，"
+          "无任何断言被执行。")
+    print("注：目录里现存的 handler.py.bak 未被冒用为基线——它与本脚本所指的"
+          "修复前状态是否对应未经验证，冒用会悄悄改变差分基线的含义。")
+    print("如需恢复本验证：找回对应历史备份后重跑本脚本。")
+    print("=" * 76)
+    sys.exit(0)
+
+OLD = load(OLD_BAK, "h_old")
 NEW = load(DEV + r"\handler.py", "h_new")
 
 GUARD_A_OLD = OLD.GUARDS[5]
@@ -102,3 +126,5 @@ print("用例数 =", len(COMMANDS), " 不一致 =", diff)
 print()
 print("结论：记忆化为纯性能优化，判定逐条一致。" if diff == 0
       else "结论：存在行为变化，必须排查！")
+# README 口径：退出码即结论——差分不一致必须非 0，不许打印 FAIL 还以 0 放行。
+sys.exit(0 if diff == 0 else 1)

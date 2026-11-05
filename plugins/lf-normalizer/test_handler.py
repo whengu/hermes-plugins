@@ -14,12 +14,13 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import pathlib
 import sys
 import tempfile
 import types
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 HERE = Path(__file__).resolve().parent
 
@@ -65,6 +66,40 @@ def _make_skill(root: Path, name: str, files: dict[str, bytes]) -> Path:
 
 def _cr_count(p: Path) -> int:
     return p.read_bytes().count(b"\r")
+
+
+class _LogCapture(logging.Handler):
+    """捕获 handler 模块 logger 的记录（标准库手段，不依赖 pytest）。
+
+    用法：``with _LogCapture(handler_module) as cap: ...`` —— 进入时把该 logger 临时
+    降到 DEBUG（否则高级别记录虽发得出、低级别记录会被 root 级别挡掉，捕不全），
+    退出时恢复原级别并摘除 handler，不污染其他用例。
+    """
+
+    def __init__(self, module: Any) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._module = module
+        self._saved_level: int = logging.NOTSET
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def __enter__(self) -> "_LogCapture":
+        lg = self._module.logger
+        self._saved_level = lg.level
+        lg.addHandler(self)
+        lg.setLevel(logging.DEBUG)
+        return self
+
+    def __exit__(self, *exc: Any) -> Literal[False]:  # 永不吞异常，with 后的断言必定执行
+        lg = self._module.logger
+        lg.removeHandler(self)
+        lg.setLevel(self._saved_level)
+        return False
+
+    def at_or_above(self, level: int) -> list[logging.LogRecord]:
+        return [r for r in self.records if r.levelno >= level]
 
 
 # --------------------------------------------------------------------------- #
@@ -139,7 +174,7 @@ def case_single_op_form(handler, root: Path) -> None:
 
 def case_unknown_skill(handler, root: Path) -> None:
     ret = handler.on_post_tool_call("skill_manage", {"operations": [{"name": "no-such-skill", "action": "patch"}]})
-    assert ret is None, "解析不到时必须安静跳过"
+    assert ret is None, "解析不到时必须跳过且不上抛（降级留痕的可见性由 WARNING 用例单独断言）"
 
 
 def case_find_skill_raises(handler, root: Path) -> None:
@@ -169,14 +204,16 @@ def case_write_failure_keeps_content(handler, root: Path) -> None:
     before = target.read_bytes()
     original = pathlib.Path.write_bytes
 
-    def _boom(self, data):  # type: ignore[no-untyped-def]
+    # 有意越界：测试要注入写失败，只能替换 pathlib.Path 的实例方法；用 setattr
+    # 而不是直接赋值压类型错（赋值式写法曾靠 type: ignore 静音，签名漂移会连真错一起压掉）。
+    def _boom(self: Any, data: bytes) -> None:
         raise OSError("模拟写失败")
 
-    pathlib.Path.write_bytes = _boom  # type: ignore[assignment]
+    setattr(pathlib.Path, "write_bytes", _boom)
     try:
         status = handler.normalize_file(target)
     finally:
-        pathlib.Path.write_bytes = original  # type: ignore[assignment]
+        setattr(pathlib.Path, "write_bytes", original)
     assert status == "error", f"写失败应报 error，实得 {status}"
     assert target.read_bytes() == before, "写失败不得留下半截内容"
 
@@ -186,6 +223,39 @@ def case_normalize_statuses(handler, root: Path) -> None:
     assert handler.normalize_file(skill / "a.md") == "normalized"
     assert handler.normalize_file(skill / "b.md") == "clean"
     assert handler.normalize_file(skill / "c.md") == "empty"
+
+
+# ---- 日志级别用例 ----------------------------------------------------------------
+# 依据：Hermes `hermes_logging.setup_logging()` 把 config.yaml `logging.level` 同时用作
+# root logger 与 agent.log handler 级别；部署环境该值为 WARNING 且不允许改配置。
+# 因此关键事件若记 INFO 就永不落盘——"没日志"不能证明"没运行"，fail-open 静默失效
+# 无从验收（本项目实际踩过的可验收性缺陷）。以下用例把级别钉死为规格。
+
+def case_normalized_logs_warning(handler, root: Path) -> None:
+    _make_skill(root, "log-warn", {"SKILL.md": b"# t\r\nline2\r\n"})
+    with _LogCapture(handler) as cap:
+        handler.on_post_tool_call("skill_manage", {"operations": [{"name": "log-warn", "action": "patch"}]})
+    hits = [r for r in cap.records if r.levelno == logging.WARNING and "归一" in r.getMessage()]
+    assert hits, "归一成功必须以 WARNING 记录（INFO 在 logging.level=WARNING 下不落盘）"
+    msg = hits[0].getMessage()
+    assert "CRLF=2" in msg and "字节 12→10" in msg, f"日志须含 CR 计数与前后字节数，实得：{msg}"
+    assert "SKILL.md" in msg, f"日志须含目标文件路径，实得：{msg}"
+
+
+def case_clean_hit_logs_no_warning(handler, root: Path) -> None:
+    _make_skill(root, "log-clean", {"SKILL.md": b"# lf\nalready\n"})
+    with _LogCapture(handler) as cap:
+        handler.on_post_tool_call("skill_manage", {"operations": [{"name": "log-clean", "action": "patch"}]})
+    loud = cap.at_or_above(logging.WARNING)
+    assert not loud, f"纯 LF 命中不得产生 WARNING 及以上日志（防刷屏）：{[r.getMessage() for r in loud]}"
+
+
+def case_unresolved_skill_logs_warning(handler, root: Path) -> None:
+    with _LogCapture(handler) as cap:
+        ret = handler.on_post_tool_call("skill_manage", {"operations": [{"name": "ghost-skill", "action": "patch"}]})
+    assert ret is None
+    hits = [r for r in cap.at_or_above(logging.WARNING) if "ghost-skill" in r.getMessage()]
+    assert hits, "解析不到 skill 目录属降级分支，必须 WARNING 可见，不许静默跳过"
 
 
 CASES: list[tuple[str, Callable[[Any, Path], None]]] = [
@@ -204,6 +274,9 @@ CASES: list[tuple[str, Callable[[Any, Path], None]]] = [
     ("隐藏/缓存目录跳过", case_hidden_dirs_skipped),
     ("写失败不留半截", case_write_failure_keeps_content),
     ("normalize_file 状态机", case_normalize_statuses),
+    ("归一成功记 WARNING（含 CR 数/字节变化）", case_normalized_logs_warning),
+    ("纯 LF 命中不产 WARNING（降噪）", case_clean_hit_logs_no_warning),
+    ("解析不到 skill 目录记 WARNING（降级不静默）", case_unresolved_skill_logs_warning),
 ]
 
 

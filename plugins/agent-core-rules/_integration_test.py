@@ -10,8 +10,9 @@ import importlib.util
 import logging
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from _env import active_import_check, active_workspace
 
@@ -52,15 +53,20 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def render_one(section: PluginSystemPromptSection,
-               session: object = SESSION_DEFAULT) -> str | None:
+               session: Mapping[str, Any] = SESSION_DEFAULT) -> str | None:
     """走内核真实渲染路径（含 max_chars / 保留标记 / 预算检查）。"""
     mixin = PluginDispatchMixin()
-    mixin._system_prompt_sections = {section.id: section}
-    rendered = mixin.render_system_prompt_sections(session)  # type: ignore[arg-type]
+    # `_system_prompt_sections` 由宿主类 PluginManager.__init__ 初始化
+    # （hermes_cli/plugins.py），PluginDispatchMixin 只消费、不声明它，静态检查因此
+    # 看不到该属性（直接赋值会被 ty/pyright 判成 unknown attribute）。这里有意用
+    # setattr 越界：本测试只要驱动 mixin 的渲染路径；构造完整 PluginManager 会触发
+    # 插件发现与加载副作用，把用户环境整体拖进来，正是这个测试要避开的。
+    setattr(mixin, "_system_prompt_sections", {section.id: section})
+    rendered = mixin.render_system_prompt_sections(session)
     return rendered[0].content if rendered else None
 
 
-def render_rules(session: object = SESSION_DEFAULT) -> str | None:
+def render_rules(session: Mapping[str, Any] = SESSION_DEFAULT) -> str | None:
     """按给定 session 渲染本插件的 section。"""
     return render_one(PluginSystemPromptSection(
         id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",

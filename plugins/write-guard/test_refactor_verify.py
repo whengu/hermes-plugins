@@ -6,6 +6,9 @@ import sys
 spec = importlib.util.spec_from_file_location(
     "handler",
     r"D:\myagent\workspace\project\hermes-plugins\plugins\write-guard\handler.py")
+# spec/loader 可能为 None（路径错、文件不可读）：不判空就直接用，静态检查会报
+# Optional 成员访问，而且真出问题时抛的是看不懂的 AttributeError。
+assert spec is not None and spec.loader is not None, "无法加载 handler.py"
 handler = importlib.util.module_from_spec(spec)
 sys.modules["handler"] = handler
 spec.loader.exec_module(handler)
@@ -73,7 +76,10 @@ for name, tool, args, exp_act, exp_key in CASES:
         got_key = res.get("rule_key", "-")
     ok = got_act == exp_act
     if ok and exp_key:
-        ok = exp_key in got_key
+        # got_key 在 res 为 None 时是 None（见上面 L72-73 分支），而期望 rule_key 的用例
+        # 一旦同时命中"返回 None"，`exp_key in None` 会直接抛 TypeError，把整个测试脚本
+        # 炸掉——真实缺陷就被"脚本崩了"掩盖成环境问题。判空后它记 FAIL，用例继续跑完。
+        ok = got_key is not None and exp_key in got_key
     if not ok:
         bad += 1
     print("%-30s %-10s %-10s %-20s %s"
@@ -82,5 +88,10 @@ for name, tool, args, exp_act, exp_key in CASES:
 print("-" * 88)
 print("不符 =", bad, "/", len(CASES))
 print()
-print("结论：路径误拦已修复（弹审批卡而非静默拦截），")
-print("      gateway 操作全部弹审批卡让用户决定。")
+if bad == 0:
+    print("结论：路径误拦已修复（弹审批卡而非静默拦截），")
+    print("      gateway 操作全部弹审批卡让用户决定。")
+else:
+    print(f"结论：{bad} 条用例不符，必须排查！")
+# README 口径：退出码即结论——有用例不符必须非 0，不许打印 FAIL 还以 0 放行。
+sys.exit(0 if bad == 0 else 1)

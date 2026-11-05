@@ -11,6 +11,9 @@ def register(ctx):
     # 不占通用模块名 —— 避免多插件同名 handler.py 在 sys.modules 互相遮蔽。
     path = Path(__file__).resolve().parent / "handler.py"
     spec = importlib.util.spec_from_file_location("write_guard_handler", str(path))
+    # spec/loader 可能为 None（路径错、文件不可读）：不判空就直接用，静态检查会报
+    # Optional 成员访问，而且真出问题时抛的是看不懂的 AttributeError。
+    assert spec is not None and spec.loader is not None, f"无法加载 handler.py：{path}"
     handler = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(handler)
 

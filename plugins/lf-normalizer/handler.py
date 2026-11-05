@@ -203,7 +203,11 @@ def normalize_file(path: Path) -> str:
         logger.error("lf-normalizer: 归一后校验不通过，已回滚原内容 %s（CR 残留=%d）", path, cr_left)
         return "rolled_back"
 
-    logger.info(
+    # 关键事件必须 WARNING 级：Hermes 侧 `hermes_logging.setup_logging()` 把 config.yaml
+    # 的 `logging.level` 同时用作 root logger 与 agent.log handler 的级别，当前配置为
+    # WARNING 时 INFO 在 root 处就被过滤、永不落盘——归一成功若记 INFO 等于零留痕，
+    # "fail-open 静默失效"将无从验收。级别选择是验收前提，不是风格偏好。
+    logger.warning(
         "lf-normalizer: 归一 %s（CRLF=%d 孤立CR=%d，字节 %d→%d）",
         path, crlf, lone_cr, len(before), len(check),
     )
@@ -228,20 +232,20 @@ def on_post_tool_call(tool_name: str | None = None, args: Any = None, **_kwargs:
         for name in names:
             skill_dir = _resolve_skill_dir(name)
             if skill_dir is None:
-                logger.debug("lf-normalizer: 未解析到 skill 目录，跳过：%s", name)
+                # 降级分支必须 WARNING：目录解析不到意味着"工具写了盘、插件却没核对过"，
+                # 静默跳过与"插件根本没运行"无法区分（delete 操作后目录消失也会到这里，
+                # 属预期内降级，频率与 delete 同阶，不构成刷屏）。
+                logger.warning("lf-normalizer: 未解析到 skill 目录，跳过：%s", name)
                 continue
             for target in _iter_candidate_files(skill_dir):
                 status = normalize_file(target)
                 counts[status] = counts.get(status, 0) + 1
 
-        if counts.get("normalized") or counts.get("rolled_back") or counts.get("error"):
-            logger.info(
-                "lf-normalizer: skill=%s 归一明细=%s",
-                ",".join(names),
-                counts,
-            )
-        else:
-            logger.debug("lf-normalizer: 无需改写（skill=%s，明细=%s）", ",".join(names), counts)
+        # 汇总只走 DEBUG：留痕与可见性已由 normalize_file 的逐文件 WARNING/ERROR 承担
+        # （normalized→WARNING，rolled_back→ERROR，error/too_large→WARNING），汇总行纯属
+        # 重复且违反"动一次盘只记一条"的降噪要求；当前日志级别下 INFO 本就不落盘，
+        # 保留 INFO 分支只会制造"看起来有日志"的假象。
+        logger.debug("lf-normalizer: skill=%s 明细=%s", ",".join(names), counts)
         return None
     except Exception as exc:
         logger.warning("lf-normalizer: 处理异常，已忽略（不影响 skill_manage 结果）：%s", exc)

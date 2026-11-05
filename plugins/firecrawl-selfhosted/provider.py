@@ -5,13 +5,18 @@ the largest provider migrated in this PR; it captures the full inline
 firecrawl implementation that previously lived in tools/web_tools.py:
 
   - :data:`Firecrawl` lazy proxy that defers the ~200ms SDK import to
-    first use (re-exported by tools.web_tools for backward compat with
-    existing tests that mock that name).
+    first use. Nothing re-exports it: upstream ``tools/web_tools.py``
+    holds no ``Firecrawl`` binding at all (its own module comment says
+    the lazy SDK proxy lives in the provider module), so the legacy
+    ``patch("tools.web_tools.Firecrawl")`` target cannot reach this
+    proxy — tests of this fork must patch this module.
   - :func:`_get_firecrawl_client` with direct + managed-gateway dual
     mode, controlled by ``web.use_gateway`` config when both are
     configured.
-  - :func:`check_firecrawl_api_key` re-exported (tests + tools_config
-    setup hint depend on this name living in tools.web_tools).
+  - :func:`check_firecrawl_api_key` — reached only through this
+    plugin's provider registration. ``tools.web_tools`` keeps a
+    same-named module-level import, but it binds the *upstream bundled*
+    provider (``plugins/web/firecrawl/provider.py``), not this file.
   - :func:`_extract_web_search_results` / :func:`_extract_scrape_payload`
     response-shape normalizers that handle SDK / direct API / gateway
     response variants.
@@ -41,6 +46,15 @@ Env vars::
     TOOL_GATEWAY_DOMAIN=...          # alternate gateway env
     TOOL_GATEWAY_SCHEME=...
     TOOL_GATEWAY_USER_TOKEN=...
+
+Development note: edit this source-repo copy only — deployed plugin dirs
+are read-only copies and get silently overwritten on the next deploy.
+Maintenance fix: the old ``import tools.web_tools as _wt`` attribute
+lookups referenced symbols that no longer exist there; they now import
+from their real homes (``tools.managed_tool_gateway`` /
+``tools.tool_backend_helpers``, mirroring upstream
+plugins/web/firecrawl/provider.py), and the Firecrawl client cache moved
+from the shared ``tools.web_tools`` slots onto this module.
 """
 
 from __future__ import annotations
@@ -48,10 +62,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, NoReturn, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from agent.web_search_provider import WebSearchProvider
+from tools import managed_tool_gateway as _gateway
+from tools import tool_backend_helpers as _backend_helpers
 from tools.url_safety import is_safe_url
 from tools.website_policy import check_website_access
 
@@ -65,9 +81,11 @@ logger = logging.getLogger(__name__)
 # trees) on a cold CLI. We only need it when the backend is actually
 # "firecrawl", so defer the import to first use via a callable proxy.
 #
-# Tests that do ``patch("tools.web_tools.Firecrawl", ...)`` continue to
-# work because tools/web_tools.py re-exports ``Firecrawl`` from this
-# module — so the patched name still references the same proxy instance.
+# Nothing outside this module references the proxy. Upstream
+# ``tools/web_tools.py`` has no ``Firecrawl`` import (verified by grepping
+# the module: the name only appears in prose), so
+# ``patch("tools.web_tools.Firecrawl", ...)`` cannot retarget this
+# instance — fork-side tests patch ``provider.Firecrawl`` here.
 
 if TYPE_CHECKING:
     from firecrawl import Firecrawl as FirecrawlSDK  # noqa: F401 — type hints only
@@ -76,9 +94,15 @@ _FIRECRAWL_CLS_CACHE: Optional[type] = None
 
 
 def _load_firecrawl_cls() -> type:
-    """Import and cache ``firecrawl.Firecrawl``."""
+    """Import and cache ``firecrawl.Firecrawl``.
+
+    用局部变量承接再返回：直接 `return _FIRECRAWL_CLS_CACHE` 时，全局变量的声明类型是
+    `Optional[type]`，检查器无法在 `if ... is None:` 分支之后仍认定它非空，会报
+    「返回 Unknown | type | None 而签名是 type」。
+    """
     global _FIRECRAWL_CLS_CACHE
-    if _FIRECRAWL_CLS_CACHE is None:
+    cached = _FIRECRAWL_CLS_CACHE
+    if cached is None:
         try:
             from tools.lazy_deps import ensure as _lazy_ensure
 
@@ -89,8 +113,9 @@ def _load_firecrawl_cls() -> type:
             raise ImportError(str(exc))
         from firecrawl import Firecrawl as _cls  # noqa: WPS433 — deliberately lazy
 
-        _FIRECRAWL_CLS_CACHE = _cls
-    return _FIRECRAWL_CLS_CACHE
+        cached = _cls
+        _FIRECRAWL_CLS_CACHE = cached
+    return cached
 
 
 class _FirecrawlProxy:
@@ -115,10 +140,20 @@ Firecrawl = _FirecrawlProxy()
 # Client construction (direct vs managed-gateway)
 # ---------------------------------------------------------------------------
 #
-# The canonical cache slots live on :mod:`tools.web_tools` so tests that do
-# ``tools.web_tools._firecrawl_client = None`` between cases see fresh
-# state. The plugin reads/writes through that public module — see
-# :func:`_get_firecrawl_client` below.
+# Client cache slots live on THIS module (`_firecrawl_client` /
+# `_firecrawl_client_config`), not on :mod:`tools.web_tools`. Upstream's
+# provider keeps them on tools.web_tools on purpose ("tests that reset
+# _firecrawl_client there see it", plugins/web/firecrawl/provider.py); this
+# fork deliberately diverges because:
+#   1. this fork ships none of those tests that reset the web_tools slot;
+#   2. config.yaml enables web-firecrawl and web-firecrawl-selfhosted at the
+#      same time, so sharing the same-named slots lets the two providers
+#      evict each other's cached client;
+#   3. reading/writing leftover upstream module variables that nothing else
+#      uses is exactly how this file's silent attribute drift went unnoticed.
+
+_firecrawl_client: Any = None
+_firecrawl_client_config: Optional[tuple] = None
 
 
 def _get_direct_firecrawl_config() -> Optional[tuple]:
@@ -142,24 +177,19 @@ def _get_direct_firecrawl_config() -> Optional[tuple]:
 
 def _get_firecrawl_gateway_url() -> str:
     """Return the configured Firecrawl gateway URL."""
-    import tools.web_tools as _wt
-
-    return _wt.build_vendor_gateway_url("firecrawl")
+    return _gateway.build_vendor_gateway_url("firecrawl")
 
 
 def _is_tool_gateway_ready() -> bool:
     """Return True when gateway URL + Nous Subscriber token are available.
 
-    Reads ``peek_nous_access_token`` and ``resolve_managed_tool_gateway``
-    via :mod:`tools.web_tools` rather than direct imports, so unit tests
-    that ``patch("tools.web_tools._peek_nous_access_token", ...)`` see
-    their patches honored. The names are re-exported on
-    :mod:`tools.web_tools` for exactly this reason.
+    Reads ``resolve_managed_tool_gateway`` / ``peek_nous_access_token`` from
+    :mod:`tools.managed_tool_gateway` where they actually live (mirrors the
+    upstream provider). The old ``tools.web_tools`` lookup targeted names
+    that do not exist there and raised AttributeError at runtime.
     """
-    import tools.web_tools as _wt
-
-    return _wt.resolve_managed_tool_gateway(
-        "firecrawl", token_reader=_wt._peek_nous_access_token
+    return _gateway.resolve_managed_tool_gateway(
+        "firecrawl", token_reader=_gateway.peek_nous_access_token
     ) is not None
 
 
@@ -171,17 +201,18 @@ def _has_direct_firecrawl_config() -> bool:
 def check_firecrawl_api_key() -> bool:
     """Return True when Firecrawl backend (direct or gateway) is usable.
 
-    Re-exported by :mod:`tools.web_tools` for backward compatibility with
-    existing tests and the ``hermes tools`` setup flow.
+    ``tools.web_tools`` exposes a same-named function, but only as a
+    module-level import of the upstream bundled provider — it never
+    re-exported this fork's copy, so patching or calling it through
+    ``tools.web_tools`` does not affect this module (and vice versa).
+    This copy is reached via ``register_web_search_provider`` only.
     """
     return _has_direct_firecrawl_config() or _is_tool_gateway_ready()
 
 
 def _firecrawl_backend_help_suffix() -> str:
     """Return optional managed-gateway guidance for Firecrawl help text."""
-    import tools.web_tools as _wt
-
-    if not _wt.managed_nous_tools_enabled():
+    if not _backend_helpers.managed_nous_tools_enabled():
         return ""
     return (
         ", or use the Nous Tool Gateway via your subscription "
@@ -189,22 +220,26 @@ def _firecrawl_backend_help_suffix() -> str:
     )
 
 
-def _raise_web_backend_configuration_error() -> None:
-    """Raise a clear error for unsupported web backend configuration."""
-    import tools.web_tools as _wt
+def _raise_web_backend_configuration_error() -> NoReturn:
+    """Raise a clear error for unsupported web backend configuration.
 
+    返回类型必须是 `NoReturn` 而不是 `None`：调用点写成
+    `if x is None: _raise_...(); x.attr`，标成 `None` 时静态检查不知道这里
+    不会返回，会把后面的 `x.attr` 判成 Optional 成员访问（真错误被当成假错误，
+    反过来真漏检也会被掩盖）。
+    """
     message = (
         "Web tools are not configured. "
         "Set FIRECRAWL_API_KEY for cloud Firecrawl or set FIRECRAWL_API_URL "
         "for a self-hosted Firecrawl instance."
     )
-    if _wt.managed_nous_tools_enabled():
+    if _backend_helpers.managed_nous_tools_enabled():
         message += (
             " With your Nous subscription you can also use the Tool Gateway. "
             "run `hermes tools` and select Nous Subscription as the web provider."
         )
     else:
-        message += " " + _wt.nous_tool_gateway_unavailable_message(
+        message += " " + _backend_helpers.nous_tool_gateway_unavailable_message(
             "managed Firecrawl web tools",
         )
     raise ValueError(message)
@@ -219,23 +254,22 @@ def _get_firecrawl_client() -> Any:
 
     Raises ValueError when neither path is usable.
 
-    The cached client is stored on :mod:`tools.web_tools` (as
-    ``_firecrawl_client`` and ``_firecrawl_client_config``) rather than on
-    this plugin module so that unit tests that reset the cache via
-    ``tools.web_tools._firecrawl_client = None`` keep working. Helper
-    functions (``prefers_gateway``, ``resolve_managed_tool_gateway``,
-    ``_read_nous_access_token``, ``Firecrawl``) are also looked up via
-    :mod:`tools.web_tools` for the same reason — see
-    :func:`_is_tool_gateway_ready`.
+    The cached client is stored on this module (``_firecrawl_client`` /
+    ``_firecrawl_client_config``, defined next to the client-construction
+    section header) — a deliberate divergence from upstream's shared
+    :mod:`tools.web_tools` slots; see the rationale there. Gateway/direct
+    helpers come from their real homes: :mod:`tools.tool_backend_helpers`
+    (``prefers_gateway``) and :mod:`tools.managed_tool_gateway`
+    (``resolve_managed_tool_gateway``, ``read_nous_access_token``).
     """
-    import tools.web_tools as _wt
+    global _firecrawl_client, _firecrawl_client_config
 
     direct_config = _get_direct_firecrawl_config()
-    if direct_config is not None and not _wt.prefers_gateway("web"):
+    if direct_config is not None and not _backend_helpers.prefers_gateway("web"):
         kwargs, client_config = direct_config
     else:
-        managed_gateway = _wt.resolve_managed_tool_gateway(
-            "firecrawl", token_reader=_wt._read_nous_access_token
+        managed_gateway = _gateway.resolve_managed_tool_gateway(
+            "firecrawl", token_reader=_gateway.read_nous_access_token
         )
         if managed_gateway is None:
             logger.error(
@@ -254,21 +288,20 @@ def _get_firecrawl_client() -> Any:
             managed_gateway.nous_user_token,
         )
 
-    cached = getattr(_wt, "_firecrawl_client", None)
-    cached_config = getattr(_wt, "_firecrawl_client_config", None)
-    if cached is not None and cached_config == client_config:
-        return cached
+    if _firecrawl_client is not None and _firecrawl_client_config == client_config:
+        return _firecrawl_client
 
-    # Construct via the re-exported Firecrawl proxy on tools.web_tools so
-    # unit tests patching ``tools.web_tools.Firecrawl`` see their mock.
-    _wt._firecrawl_client = _wt.Firecrawl(**kwargs)
+    # Construct via the module-level lazy Firecrawl proxy defined above —
+    # same posture as the upstream provider — so the SDK import stays
+    # deferred to first client construction.
+    client = Firecrawl(**kwargs)
     # 修复 firecrawl v2 SDK 丢弃 api_url 路径前缀（如 /firecrawl）的问题：
     # v2 的 HttpClient._build_url 对绝对路径 endpoint 用 urljoin，会替换掉
     # base 路径部分。仅在 api_url 带非根路径时打补丁，无前缀用户不受影响。
     _firecrawl_cfg_url = kwargs.get("api_url") or ""
     _firecrawl_cfg_parsed = urlparse(_firecrawl_cfg_url)
     if _firecrawl_cfg_parsed.path and _firecrawl_cfg_parsed.path != "/":
-        _firecrawl_v2hc = _wt._firecrawl_client._v2_client.http_client
+        _firecrawl_v2hc = client._v2_client.http_client
         _firecrawl_v2hc_orig_build_url = _firecrawl_v2hc._build_url
         _firecrawl_prefix_url = _firecrawl_cfg_url.rstrip("/")
 
@@ -278,20 +311,21 @@ def _get_firecrawl_client() -> Any:
             return f"{_firecrawl_prefix_url}/{endpoint.lstrip('/')}"
 
         _firecrawl_v2hc._build_url = _firecrawl_build_url_with_prefix
-    _wt._firecrawl_client_config = client_config
-    return _wt._firecrawl_client
+    _firecrawl_client = client
+    _firecrawl_client_config = client_config
+    return client
 
 
 def _reset_client_for_tests() -> None:
     """Drop the cached Firecrawl client so tests can re-instantiate cleanly.
 
-    Clears the canonical slots on :mod:`tools.web_tools` (where
-    :func:`_get_firecrawl_client` reads/writes them).
+    Clears this module's cache slots (where :func:`_get_firecrawl_client`
+    reads/writes them).
     """
-    import tools.web_tools as _wt
+    global _firecrawl_client, _firecrawl_client_config
 
-    _wt._firecrawl_client = None
-    _wt._firecrawl_client_config = None
+    _firecrawl_client = None
+    _firecrawl_client_config = None
 
 
 # ---------------------------------------------------------------------------

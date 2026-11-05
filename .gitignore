@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 *.pyo
 .bak
+
+# selfcheck.py 生成的临时检查器配置（含本机 install 哈希路径，禁止入库）
+.selfcheck/
