@@ -1,0 +1,15 @@
+name: lf-normalizer
+version: 1.0.0
+description: >-
+  skill 文件行尾自动归一（LF）。skill_manage 经 atomic_write_text 写盘时文本分支未传
+  newline，Python 按 os.linesep 翻译换行，Windows 上落 CRLF，与 hermes-plugins 工程
+  .gitattributes 的 `* text=auto eol=lf` 标准背离，且 .sh 被转 CRLF 后在 bash 下直接不可用。
+  本插件挂 post_tool_call 观察者：仅当 tool_name=skill_manage 时，用工具自身的
+  _find_skill 解析出它刚操作的那一个 skill 目录，把目录内白名单文本文件
+  （.md .py .sh .json .yaml .yml .txt）的 CRLF/CR 归一为 LF。只写确实含 CR 的文件，
+  先读满并断言非空再以二进制写回并重读校验，校验不过原字节回滚；已 LF 的文件不打开
+  写句柄（幂等）。不扫盘、不跨 skill、不碰 plugins/；纯观察者，返回值恒 None，
+  任何异常只告警不外抛，绝不干扰被观察的工具调用。
+python_dependencies: []
+provides_hooks:
+  - post_tool_call

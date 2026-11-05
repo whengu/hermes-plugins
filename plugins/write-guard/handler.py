@@ -1373,8 +1373,14 @@ _GATEWAY_OP_APPROVE_MESSAGE = (
 # 工具，Python 代码检查一律使用 pyright；命中直接 block（不弹审批、不进审批门）。
 _PY_COMPILE_BLOCK_RE = re.compile(r"\bpy_compile\b", re.IGNORECASE)
 _PY_COMPILE_BLOCK_MESSAGE = (
-    "write-guard 工具禁令：工具「{tool_name}」将调用 py_compile。py_compile 已被用户"
-    "禁用，Python 代码检查一律使用 pyright；本次调用已直接阻止。"
+    "write-guard 工具禁令：工具「{tool_name}」的命令文本包含 py_compile（该守卫按词边界"
+    "匹配命令文本，命中即 block）。py_compile 只做语法编译、查不出类型错误与未定义名，"
+    "检查效果不足，已被用户禁用。Python 代码检查请改用具备类型检查能力的静态检查器"
+    "（pyright 或 ty check 任一即可，二者等价，判据是检查能力而非用哪个；可直接跑 "
+    "python-code-check skill 的 scripts/pycheck.py，一条命令跑完并给退出码）。"
+    "若你并非要执行 py_compile、只是命令里出现该字样（例如检索或查看本守卫自身源码），"
+    "本守卫只作用于 terminal.command 与 execute_code.code 两个参数，文件类工具不在作用面内，"
+    "请改用 read_file / search_files 继续完成任务，不必整体停手等指示。本次调用已直接阻止。"
 )
 
 # 守卫 G 匹配（2026-09-27）：命令文本出现 codex（codex exec 等执行 codex CLI

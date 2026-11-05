@@ -10,6 +10,7 @@ import importlib.util
 import logging
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 from _env import active_import_check, active_workspace
@@ -33,10 +34,15 @@ PLUGIN = Path(__file__).parent / "__init__.py"
 RULES = Path(r"D:/myagent/workspace/rules/.hermes.md")
 
 spec = importlib.util.spec_from_file_location("acr", PLUGIN)
+assert spec is not None and spec.loader is not None, f"无法加载插件模块：{PLUGIN}"
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 failures: list[str] = []
+
+# 插件现在按 session_info["profile_name"] 决定注入哪份规则（profile gate）。
+# 内核传的是 MappingProxyType，这里用同一类型，避免插件只对裸 dict 生效。
+SESSION_DEFAULT = types.MappingProxyType({"profile_name": "default"})
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -45,19 +51,27 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         failures.append(name)
 
 
-def render_one(section: PluginSystemPromptSection) -> str | None:
+def render_one(section: PluginSystemPromptSection,
+               session: object = SESSION_DEFAULT) -> str | None:
     """走内核真实渲染路径（含 max_chars / 保留标记 / 预算检查）。"""
     mixin = PluginDispatchMixin()
     mixin._system_prompt_sections = {section.id: section}
-    rendered = mixin.render_system_prompt_sections({})
+    rendered = mixin.render_system_prompt_sections(session)  # type: ignore[arg-type]
     return rendered[0].content if rendered else None
+
+
+def render_rules(session: object = SESSION_DEFAULT) -> str | None:
+    """按给定 session 渲染本插件的 section。"""
+    return render_one(PluginSystemPromptSection(
+        id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
+        max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"), session)
 
 
 print(f"内核上限: 单节={MAX_SYSTEM_PROMPT_SECTION_CHARS} 总量={MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS}")
 print(f"规则文件: {len(RULES.read_text(encoding='utf-8').strip())} 字符\n")
 
 print("=== A. 正常路径：内核真实渲染 ===")
-body = mod._load_rules()
+body = mod._load_rules(SESSION_DEFAULT)
 sec = PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules",
@@ -71,8 +85,8 @@ check("无冲突告警", "规则文件冲突" not in (out or ""))
 check("不含保留标记", out is not None and PLUGIN_SECTIONS_START not in out)
 
 print("\n=== B. 规则文件缺失 ===")
-orig = mod.RULES_PATH
-mod.RULES_PATH = Path(r"D:/nope/missing.md")
+orig = mod.RULES_BY_PROFILE["default"]
+mod.RULES_BY_PROFILE["default"] = Path(r"D:/nope/missing.md")
 out = render_one(PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"))
@@ -80,35 +94,35 @@ check("内核仍注入（未被丢弃）", out is not None)
 check("含失效通知", "核心规则注入失败" in (out or ""))
 check("故障类型=规则文件不可用", "规则文件不可用" in (out or ""))
 check("不含任何应急规则", "应急" not in (out or ""))
-mod.RULES_PATH = orig
+mod.RULES_BY_PROFILE["default"] = orig
 
 print("\n=== C. 规则文件为空 ===")
 tmp = Path(r"D:/myagent/workspace/rules/_empty_test.md")
 tmp.write_text("   \n\n  ", encoding="utf-8")
-mod.RULES_PATH = tmp
+mod.RULES_BY_PROFILE["default"] = tmp
 out = render_one(PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"))
 check("空文件 → 失效通知", "文件存在但内容为空" in (out or ""))
 tmp.unlink()
-mod.RULES_PATH = orig
+mod.RULES_BY_PROFILE["default"] = orig
 
 print("\n=== D. 超预算：插件自己拦下，不靠内核静默丢弃 ===")
 big = Path(r"D:/myagent/workspace/rules/_big_test.md")
 big.write_text("x" * (mod.MAX_RULES_CHARS + 10), encoding="utf-8")
-mod.RULES_PATH = big
+mod.RULES_BY_PROFILE["default"] = big
 out = render_one(PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"))
 check("内核仍注入（未被丢弃）", out is not None)
 check("含失效通知（不是静默跳过）", "超过运行中内核允许的 section 上限" in (out or ""))
 big.unlink()
-mod.RULES_PATH = orig
+mod.RULES_BY_PROFILE["default"] = orig
 
 print("\n=== E. 规则文件含内核保留标记 ===")
 bad = Path(r"D:/myagent/workspace/rules/_marker_test.md")
 bad.write_text("规则\n" + PLUGIN_SECTIONS_START + "\n后文\n", encoding="utf-8")
-mod.RULES_PATH = bad
+mod.RULES_BY_PROFILE["default"] = bad
 out = render_one(PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"))
@@ -116,7 +130,7 @@ check("内核仍注入（未被丢弃）", out is not None)
 check("含保留标记故障说明", "hermes-plugin-sections" in (out or ""))
 check("通知自身不含保留标记原文", PLUGIN_SECTIONS_START not in (out or ""))
 bad.unlink()
-mod.RULES_PATH = orig
+mod.RULES_BY_PROFILE["default"] = orig
 
 print("\n=== F. workspace 根冲突文件 ===")
 conflict = Path(r"D:/myagent/workspace/AGENTS.md")
@@ -125,7 +139,7 @@ out = render_one(PluginSystemPromptSection(
     id=mod.SECTION_ID, content=mod._load_rules, position="after_memory",
     max_chars=mod.MAX_RULES_CHARS, plugin="agent-core-rules"))
 check("含冲突告警", "规则文件冲突" in (out or ""))
-check("告警用常量路径", str(mod.RULES_PATH) in (out or ""))
+check("告警用常量路径", str(mod.RULES_BY_PROFILE["default"]) in (out or ""))
 check("规则全文仍完整", RULES.read_text(encoding="utf-8").strip() in (out or ""))
 conflict.unlink()
 out = render_one(PluginSystemPromptSection(
@@ -192,7 +206,9 @@ print("\n=== I. 两级都失败 → pre_llm_call ===")
 
 class CtxFailAll:
     def __init__(self) -> None:
-        self.hooks: dict[str, object] = {}
+        # 必须是可调用类型：写成 object 会让下面对 hooks[...] 的调用在静态检查里报
+        # "object is not callable"。
+        self.hooks: dict[str, Callable[..., dict[str, str]]] = {}
 
     def register_system_prompt_section(self, *a, **kw):
         raise ValueError("refused")
@@ -226,6 +242,17 @@ try:
     check("不抛异常", True)
 except Exception as exc:  # noqa: BLE001
     check("不抛异常", False, f"raised {exc}")
+
+print("\n=== K. profile gate（真实内核端到端）===")
+out = render_rules(types.MappingProxyType({"profile_name": "developer"}))
+check("非 default profile → 内核渲染为 None（空串被干净跳过，不报错）", out is None, repr(out)[:80])
+out = render_rules(types.MappingProxyType({"profile_name": "default"}))
+check("default profile → 正常渲染出规则", out is not None and "核心规则注入失败" not in (out or ""))
+out = render_rules(types.MappingProxyType({}))
+check("session 无 profile_name → 可见失效通知", "profile 无法识别" in (out or ""), (out or "")[:80])
+check("失效通知不含任何规则正文", "应急" not in (out or ""))
+out = render_rules(types.MappingProxyType({"profile_name": "default", "platform": "cli"}))
+check("附带其他 session 字段不影响命中", out is not None and "核心规则注入失败" not in (out or ""))
 
 print()
 if failures:
