@@ -182,8 +182,23 @@ def main(argv: list[str]) -> int:
     if not targets:
         print("没有匹配到交付文件", file=sys.stderr)
         return 2
-    ty_toml, pyright_cfg = write_configs(
-        workspace, venv, sorted({p.parent for p in targets}))
+    # 搜索路径必须给**两层**，各治一类假缺陷：
+    # ① 目标所在目录——测试脚手架运行时会把自身目录塞进 sys.path 做同级导入
+    #    （`import _env`），不给就报“`_env` 无法解析”。
+    # ② 它的父目录——包内相对导入（`from .provider import X`）要求把目标目录当成
+    #    **一个包**来解析，包名取自目录名，因此搜索根必须是目录的上一层。只给①会
+    #    造出假缺陷：实测只给插件目录时 `searchapi/__init__.py` 报 `.provider` 无法
+    #    解析，补上 plugins/ 这条就消失了。这条曾被误记成“检查器缺陷”，白挂了几天。
+    target_dirs = {p.parent for p in targets}
+    # 只扩到仓库内：曾把 selfcheck.py 的父目录（仓库根）再往上扩一层，结果把仓库的
+    # 上一层目录也变成搜索根，ty 从那里推导模块名时会撞上 `hermes-plugins` 这个非法
+    # 包名，连带把本来能解析的 searchapi 也拖回报错——搜索根给高一层比给低一层更糟。
+    parents = {d.parent for d in target_dirs if str(d.parent).startswith(str(REPO))}
+    # 仓库根**自身**不能当搜索根：实测同一目标在 `workspace + plugins/ + 插件目录`
+    # 下干净，只要再把仓库根加进去就报 `.provider` 解析不到（只给仓库根也报）。门禁
+    # 把 selfcheck.py 自己纳入受检，它的目录恰好是仓库根，故这里显式剔除。
+    search_roots = sorted((target_dirs | parents) - {REPO})
+    ty_toml, pyright_cfg = write_configs(workspace, venv, search_roots)
 
     print(f"检查环境: workspace={workspace}\n          venv={venv}")
     print(f"交付文件: {len(targets)} 个\n")
