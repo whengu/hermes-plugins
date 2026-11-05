@@ -1,0 +1,7 @@
+name: agent-core-rules
+version: 1.1.0
+description: >-
+  向主 Agent 和子 Agent 的系统提示词注入统一的核心行为规则。
+  规则内容由外部文件维护（D:\myagent\workspace\rules\.hermes.md），
+  插件只负责读取并完整注入，改规则不需要改插件代码，也不依赖工作目录。
+  注入失败时向提示词下发失效通知，要求 agent 立即停止并告知用户。

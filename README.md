@@ -10,6 +10,7 @@ Hermes 自建插件统一项目（单一 git 仓库）。
 | toast-notify | plugins/toast-notify/ | 桌面通知 |
 | firecrawl-selfhosted | plugins/firecrawl-selfhosted/ | 本地 Firecrawl 搜索/提取 |
 | searchapi | plugins/searchapi/ | SearchAPI 搜索 |
+| agent-core-rules | plugins/agent-core-rules/ | 把 rules/.hermes.md 完整注入 system prompt，主/子 Agent 通用、与 cwd 无关 |
 
 ## 目录结构
 
@@ -21,7 +22,8 @@ hermes-plugins/
     ├── write-guard/
     ├── toast-notify/
     ├── firecrawl-selfhosted/
-    └── searchapi/
+    ├── searchapi/
+    └── agent-core-rules/
 ```
 
 ## 部署
