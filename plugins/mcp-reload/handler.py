@@ -74,7 +74,7 @@ def _get_status() -> List[dict]:
     延迟导入：handler 在网关进程内被 importlib 加载，tools 包在进程启动时才可用；
     独立 getter 也便于测试替换为 mock。
     """
-    from tools.mcp_tool_discovery import get_mcp_status  # type: ignore[reportMissingImports]
+    from tools.mcp_tool_discovery import get_mcp_status
 
     return get_mcp_status()
 
@@ -278,7 +278,7 @@ def _degraded_three_step(event: Any) -> None:
 def _resolve_profile_home(profile_name: str) -> Optional[str]:
     """后台线程解析 profile 目录（无 runner，不依赖 runner 私有方法；与 run.py:4495-4506 同向）。"""
     try:
-        from hermes_cli.profiles import get_profile_dir, profile_exists  # type: ignore[reportMissingImports]
+        from hermes_cli.profiles import get_profile_dir, profile_exists
 
         if not profile_exists(profile_name):
             return None
@@ -296,11 +296,11 @@ def _profile_scope(profile_home: Optional[str]) -> Any:
     if not profile_home:
         yield
         return
-    from hermes_constants import (  # type: ignore[reportMissingImports]
+    from hermes_constants import (
         reset_hermes_home_override,
         set_hermes_home_override,
     )
-    from agent.secret_scope import (  # type: ignore[reportMissingImports]
+    from agent.secret_scope import (
         build_profile_secret_scope,
         reset_secret_scope,
         set_secret_scope,
@@ -323,7 +323,7 @@ def _profile_scope(profile_home: Optional[str]) -> Any:
 
 def _current_scope_key() -> str:
     """官方等价 scope 计算（run_turn.py:2590）：``registry.current_scope_key()``。"""
-    from tools.registry import registry  # type: ignore[reportMissingImports]
+    from tools.registry import registry
 
     return registry.current_scope_key()
 
@@ -332,24 +332,24 @@ def _current_scope_key() -> str:
 # 3. 降级三步的模块级间接层（延迟导入 + 测试可替换）
 # ---------------------------------------------------------------------------
 def _get_shutdown() -> Any:
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers  # type: ignore[reportMissingImports]
+    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
 
     return shutdown_mcp_servers
 
 
 def _get_reprobe() -> Any:
-    from tools.mcp_tool_agent import reprobe_tool_availability  # type: ignore[reportMissingImports]
+    from tools.mcp_tool_agent import reprobe_tool_availability
 
     return reprobe_tool_availability
 
 
 def _get_discover() -> Any:
-    from tools.mcp_tool_discovery import discover_mcp_tools  # type: ignore[reportMissingImports]
+    from tools.mcp_tool_discovery import discover_mcp_tools
 
     return discover_mcp_tools
 
 
 def _get_suppress_oauth() -> Any:
-    from tools.mcp_oauth import suppress_interactive_oauth  # type: ignore[reportMissingImports]
+    from tools.mcp_oauth import suppress_interactive_oauth
 
     return suppress_interactive_oauth
