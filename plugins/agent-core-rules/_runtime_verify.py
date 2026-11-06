@@ -19,8 +19,10 @@ rules_text = RULES.read_text(encoding="utf-8").strip()
 
 print(f"规则文件: {len(rules_text)} 字符 / {RULES.stat().st_size} 字节\n")
 
+SESSION_INFO = {"profile_name": "default", "platform": "cli", "cwd": r"D:\myagent\workspace"}
+
 print("=== 1. 真实渲染 plugin sections ===")
-sections = render_system_prompt_sections({})
+sections = render_system_prompt_sections(SESSION_INFO)
 print(f"  渲染出 {len(sections)} 个 section")
 for s in sections:
     print(f"    id={s.id} plugin={s.plugin} position={s.position} chars={len(s.content)}")

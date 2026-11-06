@@ -27,7 +27,8 @@ spec.loader.exec_module(m)
 
 print("  _kernel_limits():", m._kernel_limits())
 
-text = m._load_rules()
+SESSION_DEFAULT = {"profile_name": "default"}
+text = m._load_rules(SESSION_DEFAULT)
 print("\n=== _load_rules ===")
 print("  长度:", len(text))
 print("  含失效通知:", "核心规则注入失败" in text)
@@ -43,7 +44,7 @@ sec = PluginSystemPromptSection(
     max_chars=1_000_000, plugin="agent-core-rules")
 mixin = PluginDispatchMixin()
 mixin._system_prompt_sections = {sec.id: sec}
-rendered = mixin.render_system_prompt_sections({})
+rendered = mixin.render_system_prompt_sections(SESSION_DEFAULT)
 print("  渲染出:", len(rendered), "个")
 if rendered:
     print("  含故障通知:", "核心规则注入失败" in rendered[0].content)

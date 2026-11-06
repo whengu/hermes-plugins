@@ -21,7 +21,7 @@ RULES = Path(r"D:/myagent/workspace/rules/.hermes.md")
 raw = RULES.read_text(encoding="utf-8")
 file_text = raw.lstrip("\ufeff")   # 与插件一致的读取方式（不 strip）
 
-injected = m._load_rules()
+injected = m._load_rules({"profile_name": "default"})
 
 print("=== 1. 注入正文结构 ===")
 print(f"  注入总长: {len(injected)} 字符")
@@ -29,7 +29,7 @@ print(f"  规则文件（去BOM，不strip）: {len(file_text)} 字符")
 print(f"  差值（头部+告警）: {len(injected) - len(file_text)} 字符")
 
 print("\n=== 2. 头部来源说明 ===")
-header = m._source_header()
+header = m._source_header(m.RULES_PATH)
 print(f"  {header}")
 print(f"  头部长度: {len(header)}")
 
@@ -39,7 +39,7 @@ prefix = header + "\n\n"
 assert injected.startswith(prefix), "注入正文未以头部开头"
 body = injected[len(prefix):]
 # 若有冲突告警，去掉尾部
-warn = m._conflict_warning()
+warn = m._conflict_warning(m.RULES_PATH)
 if warn:
     assert body.endswith("\n\n" + warn), "告警不在预期位置"
     body = body[: -(len(warn) + 2)]

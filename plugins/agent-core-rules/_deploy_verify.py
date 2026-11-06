@@ -46,7 +46,7 @@ try:
     check("manifest 解析成功", manifest is not None)
     if manifest is not None:
         check("name 正确", manifest.name == "agent-core-rules", manifest.name)
-        check("version 1.1.0", manifest.version == "1.1.0", manifest.version)
+        check("version 1.2.0", manifest.version == "1.2.0", manifest.version)
         mgr._load_plugin(manifest)
         loaded = mgr._plugins.get("agent-core-rules")
         check("插件已加载", loaded is not None)
@@ -68,7 +68,7 @@ hooks = getattr(mgr, "_hooks", {})
 check("未注册 pre_llm_call（正常路径不该有）", not hooks.get("pre_llm_call"), str(hooks.get("pre_llm_call")))
 
 print("\n=== 4. 内核真实渲染出注入正文 ===")
-rendered = mgr.render_system_prompt_sections({})
+rendered = mgr.render_system_prompt_sections({"profile_name": "default"})
 check("渲染出 1 个 section", len(rendered) == 1, str(len(rendered)))
 if rendered:
     text = rendered[0].content

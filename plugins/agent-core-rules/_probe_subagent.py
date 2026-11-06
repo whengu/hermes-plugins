@@ -2,7 +2,6 @@
 
 关键：必须用 gateway 实际加载的代码（install workspace），不是源码树。
 """
-import os
 import sys
 from pathlib import Path
 
@@ -27,10 +26,17 @@ for k, v in getattr(mgr, "_plugins", {}).items():
         print(f"插件 {k}: enabled={v.enabled} error={v.error}")
 
 print("\n=== 不同 cwd/platform 下渲染 ===")
+all_ok = True
 for cwd in [r"D:\Project\guwh", r"C:\Users\guwh", r"D:\myagent\workspace", r"D:\myagent\workspace\rules"]:
     for plat in ["subagent", "cli"]:
-        info = {"session_id": "test", "model": "m", "provider": "p", "platform": plat, "cwd": cwd}
+        info = {"session_id": "test", "model": "m", "provider": "p",
+                "platform": plat, "cwd": cwd, "profile_name": "default"}
         rendered = mgr.render_system_prompt_sections(info)
-        hit = any("agent-core-rules" == r.id for r in rendered)
         body = next((r.content for r in rendered if r.id == "agent-core-rules"), "")
-        print(f"  cwd={cwd:34} platform={plat:9} sections={len(rendered)} 含规则={rules in body}")
+        ok = rules in body
+        all_ok &= ok
+        print(f"  cwd={cwd:34} platform={plat:9} sections={len(rendered)} 含规则={ok}")
+
+print()
+print("PASS: 所有 cwd × platform 都注入完整规则" if all_ok else "FAIL: 有组合未拿到规则")
+sys.exit(0 if all_ok else 1)
