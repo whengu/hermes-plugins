@@ -1,0 +1,22 @@
+name: root-output-guard
+version: 1.0.0
+description: >-
+  工作区根目录产物守卫：agent 的工具调用若会「直接在工作区根目录（默认
+  D:\myagent\workspace）创建或覆盖文件/目录」，返回 approve 请用户确认，而不是直接执行；
+  写入任何子目录（project/、work/、调查/、ops/、reference/、logs/、secrets/、rules/ 及
+  其下任意路径）一律放行。覆盖面：terminal.command 的输出重定向（>/>>/2>/&>/noclobber）、
+  下载落点（curl -o/-O、wget -O/-P）、复制移动落点（cp/copy/mv/install/rsync/xcopy 与
+  cp -t）、tee 输出、创建目录/文件（mkdir -p/touch/New-Item）、解包落点
+  （tar -C、unzip -d、7z -o、Expand-Archive）、克隆落点（git clone / gh repo clone）、
+  脚本内写文件（execute_code、python -c、python heredoc、node -e 里的 open/Path.write_*/
+  os.makedirs/shutil.copy/os.rename/fs.writeFile*）；write_file/patch 的 path 参数与
+  patch 的 V4A 头路径同样判定。判定为 fail-open：未定义变量、动态变量、未知命令、
+  根路径取不到一律放行；只有能确定「父目录 == 工作区根」或「落点就是工作区根」才弹确认。
+  settings.guard_mode 控制判定模式：simple（默认）只判简单字面量写法，命令里出现管道、
+  heredoc、命令替换、分号、子 shell、后台作业、未展开变量即整条放行（由周巡检兜底）；
+  full 走完整的管道/heredoc/子 shell/后台 cwd 传播解析。
+  提示文案含被拦路径、为什么不该放根目录、建议落点；用 approve 弹卡不硬拒绝；
+  settings.enabled 与 ROOT_OUTPUT_GUARD_DISABLE 可单独关闭，不影响其他插件与规则。
+python_dependencies: []
+provides_hooks:
+  - pre_tool_call
