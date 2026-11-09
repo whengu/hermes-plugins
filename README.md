@@ -13,7 +13,7 @@ Hermes 自建插件统一项目（单一 git 仓库）。
 | agent-core-rules | plugins/agent-core-rules/ | 把规则文件完整注入 system prompt；按 session 的 profile 决定注入哪份规则，未登记的 profile 不注入（部署到任何 profile 都安全） |
 | lf-normalizer | plugins/lf-normalizer/ | post_tool_call 观察者：skill_manage 落盘后把该 skill 目录内文本文件行尾归一为 LF |
 | root-output-guard | plugins/root-output-guard/ | 工作区根目录产物守卫：工具调用若会直接在工作区根创建/覆盖文件或目录 → approve 请用户确认；写入任何子目录放行（判定 fail-open） |
-| terminal-path-isolation | plugins/terminal-path-isolation/ | 终端子进程 PATH 零注入（运行时替换内核函数，剔除 Hermes store/venv 目录）。**已撤回、未交付**：部署目录已删、`plugins.enabled` 条目已撤，源码仅保留 |
+| terminal-path-isolation | plugins/terminal-path-isolation/ | 终端子进程 PATH 零注入（运行时替换内核函数，剔除 Hermes store/venv 目录）。**开发中，未部署**：源码与测试在仓库（`python test_handler.py`，结果现查），按「验收 PASS 后才部署」的流程暂不部署；含 `pre_llm_call` 会话内自检（TPI-3：非本插件接管时每会话提示一次，异常内部吞掉不外抛） |
 | api-transient-retry | plugins/api-transient-retry/ | `transform_api_error_classification`：HTTP 401/403 改写成 `overloaded` + `retryable`，走内核既有退避重试（其余状态码一律不干预；不改凭据轮换；`HERMES_API_TRANSIENT_RETRY=0` 可关闭） |
 | mcp-reload | plugins/mcp-reload/ | **WIP，未部署、勿启用**（设计/评审文档见其 `design/`、`reviews/`） |
 
@@ -30,7 +30,7 @@ hermes-plugins/
     ├── write-guard/
     ├── toast-notify/
     ├── root-output-guard/
-    ├── terminal-path-isolation/   # 已撤回，源码保留，未交付
+    ├── terminal-path-isolation/   # 开发中，未部署
     ├── firecrawl-selfhosted/   # 源码平铺；部署到 plugins\web\firecrawl-selfhosted\
     ├── searchapi/              # 源码平铺；部署到 plugins\web\searchapi\
     ├── agent-core-rules/

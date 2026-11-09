@@ -43,6 +43,15 @@
 不覆盖：Hermes 进程自身的 ``os.environ["PATH"]``（不动，Hermes 用绝对路径解析自己的
 工具）；非终端子进程 ``hermes_subprocess_env()``；docker/ssh 等远程后端。
 
+## 会话内自检（TPI-3）
+
+日志里的 WARNING 用户不会看。``pre_llm_call`` 钩子每轮判定 PATH 策略的生效方——
+plugin（本插件的 marker 属性还在）/ patch（源码里还有补丁指纹）/ none / unknown——
+非 plugin 时把一条说明作为 ``{"context": ...}`` 注入**本轮用户消息**，并要求模型显式
+转述给用户。同一 session 只提示一次（进程内去重、不落盘：新会话或重启后会重新判定）；
+子会话（``parent_session_id`` 非空）不提示，避免一次任务里每个子 Agent 都背一条。
+自检自身任何异常都被吞掉、只记一次 WARNING —— 插件绝不允许拖垮钩子链。
+
 卸载（``ctx.on_unload``）恢复原函数对象，禁用插件后行为回到上游。
 """
 
@@ -54,6 +63,7 @@ import os
 import re
 import shutil
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -359,3 +369,159 @@ def status() -> dict:
         layer = _MAKE_ENV_NAME
     return {"installed": layer is not None, "layer": layer, "roots": _store_roots(),
             "target": f"{local.__name__}.{layer or '(未接管)'}"}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TPI-3：会话内自检（pre_llm_call）
+#
+# 日志 WARNING 用户不会看，插件没接管时用户只会在终端里吃到 store 版 python/node 而
+# 不知道原因。这里在**会话内**显式说一次。
+#
+# 判据全部取自运行中的真实证据，不读日志、不猜：
+#   plugin  —— tools.environments.local 上还有本插件装的 marker 属性（install 成功）；
+#   patch   —— 该模块源文件里含补丁指纹注释（补丁不在 git 里，升级会把它冲掉）；
+#   none    —— 两者都没有，终端 PATH 就是上游原始行为（store python/node 会漏进来）；
+#   unknown —— 源文件不可读，patch/none 判不出来：诚实报告，不当成 none 也不沉默。
+# 只有 plugin 零输出；其它三种各提示一次。
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 源码补丁的稳定指纹：tools/environments/local.py 里那行本地偏差注释。
+_SOURCE_PATCH_MARKER = "ambient store-tool PATH injection disabled"
+
+STATE_PLUGIN = "plugin"
+STATE_PATCH = "patch"
+STATE_NONE = "none"
+STATE_UNKNOWN = "unknown"
+
+# 进程内已提示过的会话（有界 FIFO）。**不落盘、不设开关**：重启或新会话会重新判定，
+# 不存在「一次静默、永久静默」。
+_NOTIFIED_SESSIONS_MAX = 512
+_NOTIFIED_SESSIONS: "OrderedDict[str, None]" = OrderedDict()
+# 自检自身异常只 WARNING 一次（每轮都写日志会把真正的信号埋掉）。
+_WARNED_KEYS: set[str] = set()
+# 补丁指纹：按 (路径, mtime_ns, size) 缓存，源文件不变就不重复读盘。
+_SOURCE_PATCH_CACHE: tuple[str, int, int, bool] | None = None
+
+_NOTICE_TEMPLATES: dict[str, str] = {
+    STATE_PATCH: (
+        "[terminal-path-isolation 自检] 终端 PATH 隔离现在靠 Hermes 源码补丁生效，"
+        "本插件的运行时替换没有接管（上游函数被改名/移除，或插件安装失败）。"
+        "风险：补丁不在 git 里，Hermes 升级会把它冲掉，届时终端里的 python/node/npm 会"
+        "重新解析到 Hermes 私有工具店（$HERMES_HOME/tools）版本。"
+        "请在本轮回复里用一句话明确告知用户这一状态，并提示排查 $HERMES_HOME/logs/agent.log "
+        "里 terminal-path-isolation 的告警。本条提示每个会话只注入一次；"
+        "若你是在后续轮次的历史记录里读到它，不要重复告知用户。"
+    ),
+    STATE_NONE: (
+        "[terminal-path-isolation 自检] 终端 PATH 隔离当前未生效：既没有插件运行时替换，"
+        "也没有源码补丁。影响：terminal 工具（含后台/PTY/搜索）里的 python/node/npm 会解析到 "
+        "Hermes 私有工具店（$HERMES_HOME/tools）或 Hermes 自带 venv 的版本，"
+        "而不是用户系统的 conda/nvm。请在本轮回复里用一句话明确告知用户这一状态，"
+        "并提示排查：插件是否在 plugins.enabled、plugin.yaml 是否损坏、"
+        "$HERMES_HOME/logs/agent.log 里 terminal-path-isolation 的告警。"
+        "本条提示每个会话只注入一次；若你是在后续轮次的历史记录里读到它，不要重复告知用户。"
+    ),
+    STATE_UNKNOWN: (
+        "[terminal-path-isolation 自检] 终端 PATH 隔离的生效方判定不出来：插件运行时替换不在，"
+        "且 tools/environments/local.py 模块不可导入或其源文件读不懂（可能被编译、打包或不在原位）。"
+        "不猜测，按未生效对待。请在本轮回复里用一句话告知用户这一状态。"
+        "本条提示每个会话只注入一次；若你是在后续轮次的历史记录里读到它，不要重复告知用户。"
+    ),
+}
+
+
+def _installed_layer() -> str | None:
+    """本进程里插件的运行时替换是否还在——marker 属性本身就是证据（返回接点名）。"""
+    import tools.environments.local as local
+
+    for marker, name in ((_MARKER_ATTR, _TARGET_NAME), (_MAKE_ENV_ATTR, _MAKE_ENV_NAME)):
+        if getattr(local, marker, None) is not None:
+            return name
+    return None
+
+
+def _source_patch_present() -> bool:
+    """上游模块源文件里是否还带着那行本地补丁注释（唯一稳定指纹）。
+
+    只在 marker 属性不在时才调用；结果按 (路径, mtime_ns, size) 缓存，源文件没变就不读盘。
+    按**严格 UTF-8** 解码：读到的是 .pyc/二进制（升级后被编译打包）就让它抛出去，
+    交给 :func:`detect_layer` 判 unknown —— 不能把「读不懂」当成「确定没补丁」。
+    """
+    global _SOURCE_PATCH_CACHE
+    import tools.environments.local as local
+
+    path = Path(str(local.__file__)).resolve()
+    info = path.stat()
+    key = (str(path), info.st_mtime_ns, info.st_size)
+    if _SOURCE_PATCH_CACHE is not None and _SOURCE_PATCH_CACHE[:3] == key:
+        return _SOURCE_PATCH_CACHE[3]
+    found = _SOURCE_PATCH_MARKER in path.read_bytes().decode("utf-8")
+    _SOURCE_PATCH_CACHE = (*key, found)
+    return found
+
+
+def detect_layer() -> str:
+    """PATH 策略的生效方：``plugin`` / ``patch`` / ``none`` / ``unknown``。
+
+    ``tools.environments.local`` 导不进来（ImportError）判 unknown 而不是往外抛：
+    那正是「隔离肯定没生效」的场景，沉默才是 bug。其它真异常不在吞——交给
+    :func:`pre_llm_call` 统一兜（零输出 + 一次 WARNING），那种情况连「未生效」都没资格断言。
+    """
+    try:
+        if _installed_layer() is not None:
+            return STATE_PLUGIN
+    except ImportError:
+        logger.debug("terminal-path-isolation: tools.environments.local 不可导入，按 unknown 处理", exc_info=True)
+        return STATE_UNKNOWN
+    try:
+        return STATE_PATCH if _source_patch_present() else STATE_NONE
+    except Exception:
+        logger.debug("terminal-path-isolation: 无法读取上游模块源文件，补丁状态判不出来", exc_info=True)
+        return STATE_UNKNOWN
+
+
+def _warn_once(key: str, message: str) -> None:
+    """同一 key 只写一次 WARNING；重复的降到 DEBUG（避免每轮刷屏）。"""
+    if key in _WARNED_KEYS:
+        logger.debug(message)
+        return
+    _WARNED_KEYS.add(key)
+    logger.warning(message, exc_info=True)
+
+
+def _first_notice_for(session_key: str) -> bool:
+    """该会话是否还没提示过；True 时记下它（有界 FIFO，满了淘汰最老的，不永久关闭）。"""
+    if session_key in _NOTIFIED_SESSIONS:
+        return False
+    _NOTIFIED_SESSIONS[session_key] = None
+    while len(_NOTIFIED_SESSIONS) > _NOTIFIED_SESSIONS_MAX:
+        _NOTIFIED_SESSIONS.popitem(last=False)
+    return True
+
+
+def pre_llm_call(session_id: str = "", parent_session_id: str = "", **_payload: Any) -> dict[str, str] | None:
+    """``pre_llm_call`` 钩子：PATH 策略非 plugin 生效时，在本会话提示一次；正常时零输出。
+
+    契约（``agent/turn_context.py`` 的 ``_collect_pre_llm_call_context``）：入参含
+    ``session_id`` / ``parent_session_id`` 等字段；返回 ``{"context": "..."}`` 会被拼进
+    **本轮用户消息**（不是 system prompt），返回 ``None`` 表示不注入。
+
+    子会话（``parent_session_id`` 非空）不提示：顶层会话已经背了这条说明，一次任务里
+    每个子 Agent 再各背一条纯属烧 token。
+    """
+    try:
+        if parent_session_id:
+            return None
+        state = detect_layer()
+        if state == STATE_PLUGIN:
+            return None
+        notice = _NOTICE_TEMPLATES.get(state)
+        if not notice:  # 不该发生：未知状态不猜、不注入，也不占该会话的唯一一次名额
+            return None
+        key = str(session_id or "").strip() or "<no-session-id>"
+        if not _first_notice_for(key):
+            return None
+        return {"context": notice}
+    except Exception:
+        _warn_once("pre_llm_call", "terminal-path-isolation: 会话内自检失败，本轮不提示（终端 PATH 行为不受影响）")
+        return None

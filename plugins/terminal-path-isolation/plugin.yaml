@@ -1,5 +1,5 @@
 name: terminal-path-isolation
-version: 1.0.0
+version: 1.1.0
 description: >-
   终端子进程 PATH 零注入（运行时替换，不修改 Hermes 源码）。上游
   pm.install.activate() 把私有工具店目录（$HERMES_HOME/tools/<pkg>：python/node/npm/
@@ -18,6 +18,9 @@ description: >-
   ProcessRegistry._spawn_env（PTY/process_manage）、file_operations_search（rg）；
   不动 Hermes 进程自身 os.environ，不动非终端子进程。卸载时恢复原函数。目标函数被
   上游改名/删除时先退到 _make_run_env 包装层，两层都没有则大声告警并保持上游行为
-  （不静默假生效）。
+  （不静默假生效）。另注册 pre_llm_call 会话内自检：每轮判定 PATH 策略的生效方
+  （本插件 / 源码补丁 / 都没有 / 判不出来），非本插件接管时向该会话注入一次说明
+  （日志 WARNING 用户不会看），异常全部内部吞掉、不 block、不拖垮钩子链。
 python_dependencies: []
-provides_hooks: []
+provides_hooks:
+  - pre_llm_call

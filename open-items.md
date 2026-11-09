@@ -307,14 +307,14 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 
 证据：`path-injection-plugin.md`
 
-**当前状态：已撤回（部署目录已删、`plugins.enabled` 条目已撤），源码保留在 `plugins/terminal-path-isolation/`，未交付。**
+**当前状态：开发中，未部署。** 源码在 `plugins/terminal-path-isolation/`（TPI-3 已实现，测试 70 通过 / 0 失败 / 1 显式 SKIP）；部署目录与 `plugins.enabled` 条目按「验收 PASS 之后才部署」的流程撤回（**不是放弃开发**）。剩余：TPI-4/TPI-6（部署顺序与配置约束）、TPI-7（巡检 cron，等定稿）。
 
 | ID | 问题 | 状态 |
 |---|---|---|
 | TPI-1 | 测试 `_runtime_bin_roots()` 假设当前解释器是 Hermes venv；用系统 python 跑必红（32 通过 / 1 失败），违反"退出码即结论" | **FIXED\***（实测 35 通过 / 0 失败 / 1 显式 SKIP，EXIT=0；owner 被停止，未留 fix 报告） |
 | TPI-2 | 依赖私有符号 `_user_tools_first`/`_make_run_env`，官方 `validate` 标记 `private core imports` + `Isolation — in-process only` + `python_os_environ` | WONTFIX（方案固有代价，有退化链 + WARNING） |
-| TPI-3 | 日志 WARNING 用户不会看；需要 `pre_llm_call` 会话内自检注入 | 需求已提出，未实现（owner 被停止） |
-| TPI-4 | 与源码补丁并存时无法区分谁在生效；部署前必须先撤补丁 | OPEN（操作顺序约束） |
+| TPI-3 | 日志 WARNING 用户不会看；需要 `pre_llm_call` 会话内自检注入 | **FIXED**（70 通过 / 0 失败 / 1 SKIP，EXIT=0；四态判定 A=插件接管 / B=源码补丁 / C=都没有 / unknown；`session_id` 去重上限 512 FIFO，不永久关闭；子会话不提示；异常零输出 + 恰好一次 WARNING；reviewer 首轮 FAIL 抓到 `plugin.yaml` 漏声明 `pre_llm_call`（内核 `plugins validate` 会失败），已修后 PASS） |
+| TPI-4 | 与源码补丁并存时无法区分谁在生效；部署前必须先撤补丁 | **大部分解决**：TPI-3 四态自检能直接报告「插件接管 / 源码补丁接管 / 都没有」；部署顺序约束仍在（先部署并确认插件接管，再撤补丁，再重启确认） |
 | TPI-5 | 覆盖范围仅终端 spawn 面；`hermes_subprocess_env()`、docker/ssh 不在范围 | WONTFIX（设计边界） |
 | TPI-6 | `plugins.isolation` 若改为 `host` 则插件失效 | OPEN（配置约束） |
 | TPI-7 | 外部巡检 cron 未创建（按流程修正，等版本定稿后再建） | DEFERRED |

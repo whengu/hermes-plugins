@@ -18,7 +18,10 @@
 2. install 真的替换了 tools.environments.local._user_tools_first，uninstall 恢复原对象；
 3. 替换后 _make_run_env() 产出的环境里没有 store 条目（终端实际用的就是它）；
 4. 用该环境真起一个 bash，确认 python/node 不解析到 store 根下；
-5. register() 走真实插件入口 + on_unload 恢复。
+5. register() 走真实插件入口 + on_unload 恢复；
+6. 热路径成本（apply_policy 不得把 _store_path_dirs 的 ~320ms 带回每条命令）；
+7. 会话内自检（pre_llm_call）：三态判定 + 会话级去重 + 异常零输出只 WARNING 一次，
+   以及 plugin.yaml 必须声明实际注册的钩子（内核 plugins validate 会因此判失败）。
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -298,9 +302,13 @@ def test_register(roots: list[str]) -> None:
     class FakeCtx:
         def __init__(self) -> None:
             self.unload: list[Any] = []
+            self.hooks: dict[str, list[Any]] = {}
 
         def on_unload(self, callback: Any) -> None:
             self.unload.append(callback)
+
+        def register_hook(self, name: str, callback: Any, **_kwargs: Any) -> None:
+            self.hooks.setdefault(name, []).append(callback)
 
     handler.uninstall()
     ctx = FakeCtx()
@@ -308,6 +316,10 @@ def test_register(roots: list[str]) -> None:
     check("register 后补丁已安装", handler.status()["installed"] is True)
     check("register 接管主接点", handler.status()["layer"] == "_user_tools_first")
     check("register 登记了 on_unload", len(ctx.unload) == 1)
+    check("register 注册了 pre_llm_call 自检钩子", len(ctx.hooks.get("pre_llm_call", [])) == 1,
+          str(list(ctx.hooks)))
+    check("已接管时自检钩子零输出（不打扰模型）",
+          ctx.hooks["pre_llm_call"][0](session_id="reg-check") is None)
     for callback in reversed(ctx.unload):
         callback()
     check("on_unload 后恢复上游", handler.status()["installed"] is False)
@@ -359,6 +371,208 @@ def test_register(roots: list[str]) -> None:
     handler.uninstall()
 
 
+_RAISE = object()
+
+
+class _LogCapture(logging.Handler):
+    """收集插件 logger 的记录（验证「只 WARNING 一次」）。"""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_session_notice(local: Any) -> None:
+    print("\n[7] 会话内自检（pre_llm_call / TPI-3）")
+    saved_installed, saved_patch = handler._installed_layer, handler._source_patch_present
+
+    def fake(installed: Any, patch: Any) -> None:
+        """替换两个探测函数；``_RAISE`` 表示该探测本身抛异常。"""
+        if installed is _RAISE:
+            def _boom_installed() -> str | None:
+                raise RuntimeError("模拟：tools.environments.local 不可导入")
+            setattr(handler, "_installed_layer", _boom_installed)
+        else:
+            setattr(handler, "_installed_layer", lambda: installed)
+        if patch is _RAISE:
+            def _boom_patch() -> bool:
+                raise OSError("模拟：上游源文件不可读")
+            setattr(handler, "_source_patch_present", _boom_patch)
+        else:
+            setattr(handler, "_source_patch_present", lambda: patch)
+
+    def reset() -> None:
+        handler._NOTIFIED_SESSIONS.clear()
+        handler._WARNED_KEYS.clear()
+        handler._SOURCE_PATCH_CACHE = None
+
+    try:
+        # ── manifest 必须声明实际注册的钩子：内核 plugins validate 会因此判 exit 1 ──
+        yaml_module = None
+        for name in ("hermes_yaml", "yaml"):   # 内核读 plugin.yaml 用的就是这个加载器
+            try:
+                yaml_module = importlib.import_module(name)
+                break
+            except ImportError:
+                continue
+        if yaml_module is None:
+            skip("plugin.yaml 声明了 pre_llm_call", "环境里没有 YAML 加载器，跳过 manifest 断言")
+        else:
+            manifest = yaml_module.safe_load((HERE / "plugin.yaml").read_text(encoding="utf-8")) or {}
+            declared = manifest.get("provides_hooks") or []
+            check("plugin.yaml 声明了 pre_llm_call（否则内核 plugins validate 失败）",
+                  "pre_llm_call" in declared, str(declared))
+
+        # ── 真实证据：判据必须和现场一致，不能只看替身 ──
+        handler.uninstall()
+        reset()
+        try:
+            source = Path(str(local.__file__)).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            skip("未接管时 detect_layer 与源文件一致", "读不到 tools/environments/local.py 源文件")
+        else:
+            expect = "patch" if handler._SOURCE_PATCH_MARKER in source else "none"
+            check("未接管时 detect_layer 与源文件一致（patch/none）",
+                  handler.detect_layer() == expect, f"{handler.detect_layer()} != {expect}")
+        check("判定结果只可能是约定四态之一",
+              handler.detect_layer() in {"plugin", "patch", "none", "unknown"}, handler.detect_layer())
+        handler.install()
+        check("install 接管后 detect_layer 报 plugin", handler.detect_layer() == "plugin",
+              handler.detect_layer())
+
+        # ── A：插件已接管 → 零输出，且不占会话去重名额 ──
+        reset()
+        check("状态A：首轮零输出", handler.pre_llm_call(session_id="tpi-a") is None)
+        check("状态A：第二轮仍零输出", handler.pre_llm_call(session_id="tpi-a") is None)
+        check("状态A：不记录会话（状态变坏时才提示）", "tpi-a" not in handler._NOTIFIED_SESSIONS)
+        handler.uninstall()
+
+        # ── B：源码补丁接管 → 本会话提示一次 ──
+        fake(None, True)
+        reset()
+        first = handler.pre_llm_call(session_id="tpi-b", task_id="t", user_message="hi",
+                                     conversation_history=[], is_first_turn=True, model="m")
+        check("状态B：首轮注入 context",
+              isinstance(first, dict) and isinstance(first.get("context"), str), str(first)[:80])
+        check("状态B：提示里点明是源码补丁", "补丁" in str((first or {}).get("context", "")),
+              str(first)[:80])
+        check("状态B：从不 block（没有 action 字段）",
+              not (isinstance(first, dict) and "action" in first), str(first)[:80])
+        check("状态B：同会话重复调用不再提示", handler.pre_llm_call(session_id="tpi-b") is None)
+        check("状态B：新会话会再提示", isinstance(handler.pre_llm_call(session_id="tpi-b2"), dict))
+
+        # ── C：都没有（上游原版）→ 本会话提示一次 ──
+        fake(None, False)
+        reset()
+        none_notice = handler.pre_llm_call(session_id="tpi-c")
+        check("状态C：首轮注入 context",
+              isinstance(none_notice, dict) and "未生效" in str(none_notice.get("context", "")),
+              str(none_notice)[:80])
+        check("状态C：同会话只提示一次", handler.pre_llm_call(session_id="tpi-c") is None)
+        check("状态C：新会话重新提示", isinstance(handler.pre_llm_call(session_id="tpi-c2"), dict))
+
+        # ── 源文件不可读：判 unknown，照样提示（不静默） ──
+        fake(None, _RAISE)
+        reset()
+        check("源文件不可读时判 unknown", handler.detect_layer() == "unknown", handler.detect_layer())
+        unknown = handler.pre_llm_call(session_id="tpi-u")
+        check("unknown：仍然提示（沉默才是 bug）",
+              isinstance(unknown, dict) and "判定不出来" in str(unknown.get("context", "")),
+              str(unknown)[:80])
+
+        # ── 源文件是 .pyc/二进制：不能把「读不懂」当成「确定没补丁」 ──
+        setattr(handler, "_installed_layer", saved_installed)      # 这一段用真实探测函数
+        setattr(handler, "_source_patch_present", saved_patch)
+        with tempfile.TemporaryDirectory(prefix="tpi-bin-") as tmp:
+            binary = Path(tmp) / "local.pyc"
+            binary.write_bytes(b"\x00\x01\xff\xfe not python source \x80\x81")
+            saved_file = getattr(local, "__file__", None)
+            try:
+                setattr(local, "__file__", str(binary))
+                reset()
+                check("源文件是二进制时判 unknown（不误报 none）",
+                      handler.detect_layer() == "unknown", handler.detect_layer())
+            finally:
+                if saved_file is not None:
+                    setattr(local, "__file__", saved_file)
+                reset()
+
+        # ── 模块不可导入（ImportError）：判 unknown 且照样提示，不往外抛 ──
+        def _no_module() -> str | None:
+            raise ImportError("模拟：tools.environments.local 不可导入")
+
+        setattr(handler, "_installed_layer", _no_module)
+        reset()
+        check("模块不可导入时判 unknown（不往外抛）", handler.detect_layer() == "unknown",
+              handler.detect_layer())
+        check("模块不可导入时仍然提示用户",
+              isinstance(handler.pre_llm_call(session_id="tpi-import"), dict))
+        fake(None, False)  # 回到替身，后面的用例继续用
+
+        # ── 自检自身异常：零输出 + 只一次 WARNING，绝不外抛 ──
+        fake(_RAISE, _RAISE)
+        reset()
+        capture = _LogCapture()
+        old_level, old_propagate = handler.logger.level, handler.logger.propagate
+        handler.logger.addHandler(capture)
+        handler.logger.setLevel(logging.DEBUG)
+        handler.logger.propagate = False
+        try:
+            check("自检自身异常：零输出（不外抛）", handler.pre_llm_call(session_id="tpi-e") is None)
+            check("自检自身异常：不记会话（下一轮还能重试）",
+                  "tpi-e" not in handler._NOTIFIED_SESSIONS)
+            check("自检自身异常：第二轮同样零输出", handler.pre_llm_call(session_id="tpi-e") is None)
+        finally:
+            handler.logger.removeHandler(capture)
+            handler.logger.setLevel(old_level)
+            handler.logger.propagate = old_propagate
+        warnings = [r for r in capture.records if r.levelno == logging.WARNING]
+        check("自检自身异常：只写一次 WARNING（不每轮刷屏）", len(warnings) == 1,
+              f"{len(warnings)} 条")
+        check("WARNING 文案点明自检失败", any("会话内自检失败" in r.getMessage() for r in warnings),
+              str([r.getMessage() for r in warnings]))
+
+        # ── 子会话不提示（顶层会话已经背了这条说明） ──
+        fake(None, False)
+        reset()
+        check("子会话（parent_session_id 非空）不提示",
+              handler.pre_llm_call(session_id="tpi-child", parent_session_id="tpi-parent") is None)
+        check("子会话不占会话去重名额", "tpi-child" not in handler._NOTIFIED_SESSIONS)
+
+        # ── 去重有界：淘汰最老的，不做「一次静默、永久静默」 ──
+        reset()
+        for index in range(handler._NOTIFIED_SESSIONS_MAX + 5):
+            handler.pre_llm_call(session_id=f"tpi-bulk-{index}")
+        check("去重表有界（不会随会话数无限增长）",
+              len(handler._NOTIFIED_SESSIONS) <= handler._NOTIFIED_SESSIONS_MAX,
+              str(len(handler._NOTIFIED_SESSIONS)))
+        check("被淘汰的老会话会重新提示（不是永久关闭）",
+              isinstance(handler.pre_llm_call(session_id="tpi-bulk-0"), dict))
+
+        reset()
+        check("无 session_id 时也只提示一次",
+              isinstance(handler.pre_llm_call(), dict) and handler.pre_llm_call() is None)
+
+        # ── 提示文案本身：短、且明确要求转述给用户 ──
+        texts = handler._NOTICE_TEMPLATES
+        check("三种提示都在（patch/none/unknown）", set(texts) == {"patch", "none", "unknown"},
+              str(sorted(texts)))
+        check("每条提示都 <= 800 字符（每会话只加这点 token）",
+              all(len(t) <= 800 for t in texts.values()),
+              str({k: len(v) for k, v in texts.items()}))
+        check("每条提示都要求模型告知用户", all("告知用户" in t for t in texts.values()),
+              str([k for k, v in texts.items() if "告知用户" not in v]))
+    finally:
+        setattr(handler, "_installed_layer", saved_installed)
+        setattr(handler, "_source_patch_present", saved_patch)
+        handler._NOTIFIED_SESSIONS.clear()
+        handler._WARNED_KEYS.clear()
+        handler._SOURCE_PATCH_CACHE = None
+
+
 def test_hot_path_cost(roots: list[str]) -> None:
     print("\n[6] 热路径成本（防止把 _store_path_dirs 的 ~320ms 带回每条命令）")
     synthetic = os.pathsep.join([*roots, os.environ.get("PATH", "")])
@@ -396,6 +610,7 @@ def main() -> int:
     test_real_bash(run_env, roots)
     test_register(roots)
     test_hot_path_cost(roots)
+    test_session_notice(local)
 
     print(f"\n结果: {PASSED} 通过 / {len(FAILURES)} 失败 / {len(SKIPS)} 跳过")
     for name in FAILURES:
