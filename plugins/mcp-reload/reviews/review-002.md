@@ -1,5 +1,10 @@
 # mcp-reload 第二轮复审结论（review-002）
 
+> **已作废（v1 评审，不适用于当前实现）**：本文复审的是 2026-09-27 的 v1 设计
+> （`on_session_start` / `post_auxiliary_call` 注册、`_resolve_agent` 取 agent）。
+> 该实现已被 v2「全量重载」方案整体取代，当前代码见 `plugins/mcp-reload/handler.py`（v2.1）
+> 与 `requirements/requirement-full-reload.md`。本文的 PASS 结论**不得**作为 v2 的放行依据。
+
 **审查对象**：mcp-reload 插件修复后（F1/F2/F3 修复）
 **审查方式**：独立只读子智能体，逐条对照需求文档 + 第一轮 findings
 **审查时间**：2026-09-27

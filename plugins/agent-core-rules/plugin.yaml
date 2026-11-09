@@ -1,11 +1,23 @@
 name: agent-core-rules
-version: 1.2.0
+version: 1.4.0
 description: >-
   向主 Agent 和子 Agent 的系统提示词注入统一的核心行为规则。
   规则是 per-profile 的：插件读内核 session_info 里的 profile_name，查代码内置的
-  RULES_BY_PROFILE 决定注入哪份规则文件；未列入映射表的 profile 返回空串（内核干净
-  跳过），profile 判不出则注入失效通知并拒绝猜测——因此部署到任何 profile 都安全，
-  注入与否由运行时判定，不依赖部署时的人工纪律。
+  RULES_BY_PROFILE（大小写不敏感）决定注入哪份规则文件；未列入映射表的 profile 返回空串
+  （内核干净跳过），profile 身份不可信则注入失效通知并拒绝猜测——因此部署到任何 profile
+  都安全，注入与否由运行时判定，不依赖部署时的人工纪律。
+  真 fail-closed：内核在判不出会话身份时会回落 "default"，而 default 是唯一被映射的
+  profile。插件运行时包装 agent.system_prompt._plugin_session_info，用 _agent_home 与
+  profiles 目录结构独立推导并交叉校验，只有能证明是真 default 或 profiles/<name> 时才写
+  profile_resolved=True；False 时不读任何规则文件，只注入失效通知（要求 agent 立即告知
+  用户）。内核符号缺失/plugin host 隔离导致接管失败时记 WARNING 并退化到只信
+  profile_name 的旧行为。
   default profile 的规则源为 D:\myagent\workspace\rules\.hermes.md，
   插件只负责读取并完整注入，改规则不需要改插件代码，也不依赖工作目录。
-  注入失败时向提示词下发失效通知，要求 agent 立即停止并告知用户。
+  注入失败（文件缺失/为空/非 UTF-8/超预算/含保留标记/回调异常）时向提示词下发失效通知，
+  要求 agent 立即停止并告知用户；section 注册失败时依次降级为微型通知 section、
+  pre_llm_call 每轮推送。
+  附带目录卫生检查：本次会话 cwd 的可发现范围内（.hermes.md/HERMES.md 向上到 git root、
+  AGENTS.override.md/AGENTS.md/agents.md 逐层、CLAUDE.md/claude.md、.cursorrules、
+  .cursor/rules/*.mdc）一旦出现会被内核自动加载的规则文件，就注入冲突告警，要求 agent
+  告知用户处理；其中"发现的就是本插件注入的那份规则文件"单列提示规则会被注入两遍。

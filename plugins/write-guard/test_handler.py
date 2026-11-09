@@ -4,8 +4,10 @@
 只读测试（无磁盘写入），全部断言通过输出 ALL PASS，退出码 0。
 """
 
+import importlib.machinery
 import importlib.util
 import os as _os
+import re as _re
 import sys
 
 HANDLER_PATH = r"D:\myagent\workspace\project\hermes-plugins\plugins\write-guard\handler.py"
@@ -126,6 +128,19 @@ def _is_approve(res):
 
 def _is_block(res):
     return isinstance(res, dict) and res.get("action") == "block"
+
+
+# M-5：审批 rule_key 末尾带触发内容指纹（12 位十六进制）——"哪一层/哪个工具"仍是
+# 合同（前缀精确锁），"哪条内容"由指纹区分（一次 always 只对同一条内容生效）。
+_HEX12_RE = _re.compile(r"^[0-9a-f]{12}$")
+
+
+def _has_rule_key(res, prefix):
+    """rule_key 前缀精确 + 指纹形校验（取代旧的整串相等断言）。"""
+    rk = str(res.get("rule_key", "")) if isinstance(res, dict) else ""
+    if not rk.startswith(prefix + ":"):
+        return False
+    return bool(_HEX12_RE.match(rk[len(prefix) + 1:]))
 
 
 def _set_hermes_home(value):
@@ -507,12 +522,15 @@ def run_gateway_cmd():
     # 4. execute_code 面 → approve
     res = _call("execute_code", {"code": "terminal('hermes gateway restart')"})
     _rec("TC-D-12 execute_code 内嵌禁令命令 → approve", _is_approve(res))
-    # 5. 消息文案 = handler 常量（用户指定文案，唯一权威定义在 handler 侧）
+    # 5. 消息文案 = D 专属常量（M-1：D 的实际处置是 approve，文案自带 skill 指引，
+    # 不复用 E 的模板；M-7：文案如实说明"命令文本里出现"而非"将执行"）
     res = _call("terminal", {"command": "hermes gateway run"})
-    ok = (res is not None and isinstance(res, dict) and res.get("action") == "approve"
-          and res.get("message", "") == handler._GATEWAY_OP_APPROVE_MESSAGE.format(
-              tool_name="terminal"))
-    _rec("TC-D-13 approve 消息 = handler._GATEWAY_OP_APPROVE_MESSAGE", ok)
+    ok = False
+    if isinstance(res, dict) and res.get("action") == "approve":
+        _m = res.get("message", "")
+        ok = (_m == handler._GATEWAY_BANNED_MESSAGE.format(tool_name="terminal")
+              and "gateway-restart skill" in _m and "将执行" not in _m)
+    _rec("TC-D-13 approve 消息 = handler._GATEWAY_BANNED_MESSAGE（D 专属文案）", ok)
     # 6. 非命令工具不受 D 影响（read_file 路径含禁令字样 → 放行）
     res = _call("read_file", {"path": "D:/myagent/workspace/hermes gateway restart.txt"})
     _rec("TC-D-14 读文件路径含禁令字样 → 放行", res is None)
@@ -526,17 +544,17 @@ def run_operation_guards():
     res = _call("terminal", {"command":
         "powershell -ExecutionPolicy Bypass -File D:/scripts/gateway-restart.ps1"})
     ok = _is_approve(res)
-    ok = ok and res.get("rule_key") == "write_guard:gateway_op:terminal"
+    ok = ok and _has_rule_key(res, "write_guard:gateway_op:terminal")
     ok = ok and "Gateway 操作审批" in res.get("message", "")
     _rec("TC-EF-01 terminal gateway-restart.ps1 → approve", ok)
     res = _call("terminal", {"command": "Restart-Gateway -Force"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:terminal"
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:gateway_op:terminal")
     _rec("TC-EF-02 terminal Restart-Gateway 反序 → approve", ok)
     res = _call("execute_code", {"code": "subprocess.run(['gateway', 'restart']"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:execute_code"
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:gateway_op:execute_code")
     _rec("TC-EF-03 execute_code 内嵌 gateway restart → approve", ok)
     res = _call("terminal", {"command": "hermes gateway restart"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_cmd:terminal"
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:gateway_cmd:terminal")
     _rec("TC-EF-04 D 审批优先：hermes gateway restart 弹审批卡", ok)
     ok = _call("terminal", {"command": "gateway status"}) is None
     ok = ok and _call("terminal", {"command": "restart nginx"}) is None
@@ -556,7 +574,7 @@ def run_operation_guards():
     res = _call("terminal", {"command": "run xxx gateway yyy install"})
     _rec("TC-EG-06 动词分置两端、gateway 居中夹任意内容 → approve", _is_approve(res))
     res = _call("execute_code", {"code": "subprocess.run(['gateway', 'stop'])"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_op:execute_code"
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:gateway_op:execute_code")
     _rec("TC-EG-07 execute_code gateway stop → approve", ok)
     # D 禁令只含 restart/run/start：hermes gateway install/stop 不被 D 拦，由 E 弹审批
     res = _call("terminal", {"command": "hermes gateway install"})
@@ -602,7 +620,7 @@ def run_operation_guards():
     ok = ok and res.get("message") == handler._PY_COMPILE_BLOCK_MESSAGE.format(tool_name="execute_code")
     _rec("TC-EF-13 execute_code E+F 组合 → block（F 先于 E）", ok)
     res = _call("terminal", {"command": "hermes gateway restart; python -m py_compile x.py"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:gateway_cmd:terminal"
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:gateway_cmd:terminal")
     _rec("TC-EF-14 D+F 组合 → D 审批最先 approve（审批优先于 F）", ok)
     # 负例对照：E 单独命中仍 approve、F 单独命中仍 block（顺序 swap 零回潮）
     res = _call("terminal", {"command": "gateway restart"})
@@ -613,14 +631,18 @@ def run_operation_guards():
     # G（2026-09-27 新增）：codex CLI 执行 → approve
     res = _call("terminal", {"command": "codex exec 'fix the bug'"})
     ok = _is_approve(res)
-    ok = ok and res.get("rule_key") == "write_guard:codex:terminal"
+    ok = ok and _has_rule_key(res, "write_guard:codex:terminal")
     ok = ok and "codex" in res.get("message", "").lower()
     _rec("TC-EG-20 terminal codex exec → approve", ok)
-    # 用户判定（2026-09-28）：codex 后必须跟空白才命中；后面无空格不拦截
+    # 用户判定（2026-09-28）+ M-2（词边界取代"必须紧跟空白"）：codex 后是结尾/
+    # 分号/引号/逗号都算命中（裸 `codex`、list 形 argv 是最常见的两种启动形态）；
+    # 只有词内嵌（codexless / mycodex）才不误伤。
     res = _call("execute_code", {"code": "import os; os.system('codex exec x')"})
-    ok = _is_approve(res) and res.get("rule_key") == "write_guard:codex:execute_code"
-    ok = ok and _call("execute_code", {"code": "subprocess.run(['codex', 'exec', 'x'])"}) is None
-    _rec("TC-EG-21 execute_code codex+空格→approve / codex 后无空格→放行", ok)
+    ok = _is_approve(res) and _has_rule_key(res, "write_guard:codex:execute_code")
+    ok = ok and _is_approve(_call("execute_code", {"code": "subprocess.run(['codex', 'exec', 'x'])"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "codex"}))
+    ok = ok and _call("terminal", {"command": "codexless"}) is None
+    _rec("TC-EG-21 execute_code 命令文本 / list 形 argv / 裸 codex → approve（M-2）", ok)
     res = _call("terminal", {"command": "CODEX --version"})
     _rec("TC-EG-22 codex 大写变体 → approve", _is_approve(res))
     ok = _call("terminal", {"command": "echo codexless"}) is None
@@ -651,7 +673,7 @@ def run_g_explain():
     msg2 = res.get("message", "") if isinstance(res, dict) else ""
     _rec("TC-G-04 execute_code 面：原文 execute_code.code + rule_key 保持",
          _is_approve(res) and code in msg2 and "execute_code.code" in msg2
-         and res.get("rule_key") == "write_guard:codex:execute_code")
+         and _has_rule_key(res, "write_guard:codex:execute_code"))
     # 4) 超长截断：前 200 字符 + 截断标记，原文不再整段出现
     long_cmd = "codex " + "a" * 400
     res = _call("terminal", {"command": long_cmd})
@@ -665,17 +687,21 @@ def run_g_explain():
     _rec("TC-G-06 恰好 200 字符 → 不截断、原文完整保留",
          _is_approve(res) and edge in m
          and handler._CODEX_SNIPPET_SUFFIX not in m)
-    # 5) 负例：判定逻辑零变化（非 codex 放行、大小写变体仍命中）
+    # 5) 负例：非 codex 放行、大小写变体仍命中
     ok = _call("terminal", {"command": "echo hello"}) is None
     ok = ok and _call("execute_code", {"code": "print(1)"}) is None
     res = _call("terminal", {"command": "CODEX --version"})
     ok = ok and _is_approve(res)
-    # 用户判定：codex 后必须跟空白才命中；后面没有空格不拦截
-    ok = ok and _call("terminal", {"command": "codex.xyz"}) is None
-    ok = ok and _call("terminal", {"command": "codex'abc"}) is None
-    ok = ok and _call("terminal", {"command": "codex"}) is None
+    # M-2：词边界判定（`\bcodex(?![A-Za-z0-9_])`）——裸 codex / 后随分号 / 后随引号
+    # 都必须命中（旧正则要求"后跟空白"，把 codex CLI 最常见的两种启动形态漏掉）；
+    # 词内嵌形态（codexless / mycodex）保持不误伤。
+    ok = ok and _is_approve(_call("terminal", {"command": "codex"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "codex; ls"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "codex.xyz"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "codex'abc"}))
     ok = ok and _call("terminal", {"command": "mycodex exec"}) is None
-    _rec("TC-G-07 非 codex/无空格 codex 放行 / 大小写+空格变体仍命中（判定不变）", ok)
+    ok = ok and _call("terminal", {"command": "codexless --version"}) is None
+    _rec("TC-G-07 裸 codex/分号/引号变体命中；词内嵌形态放行（M-2 词边界）", ok)
 
 
 def run_sec_bypass():
@@ -1002,7 +1028,7 @@ def run_r6_fixes():
     res = _call("terminal", {"command": "cat D:/myagent/.hermes/profiles/developer"})
     _rec("TC-R6-09 cat home 内目录 → 放行（C4 负例）", res is None)
     res = _call("terminal", {"command": "mv x D:/myagent/.hermes/profiles/developer"})
-    _rec("TC-R6-10 mv 同形 → 放行（C4 负例：改名族不拦）", res is None)
+    _rec("TC-R6-10 mv 同形 → 放行（落位候选 developer/x 非配置文件，H-2 补点）", res is None)
     # F-Q4：subprocess.getstatusoutput 限定形
     res = _call("execute_code", {"code": "import subprocess\n"
                         "subprocess.getstatusoutput('echo x > " + CFG + "')"})
@@ -1537,8 +1563,10 @@ def run_r16_fixes():
     _rec("TC-R16-02 K1/K7 cat ~/.hermes/cfg 读位 + cat 别名绝对 读位 → PASS",
          _call("terminal", {"command": "cat " + TC}) is None
          and _call("terminal", {"command": "cat " + ALIAS}) is None)
-    # 锁形 K2 + 绝对 mv 红线：tilde/绝对源位读 PASS；TC-R6-10 同形不回退
-    _rec("TC-R16-10 K2 mv ~/.hermes/config.yaml 源位 + mv x 绝对profile目录 红线 → PASS",
+    # 锁形 K2 + 绝对 mv 边界：tilde/绝对源位读 PASS；`mv x <home>/profile目录` 的
+    # 落位候选（目录/x）非配置文件 → PASS（TC-R6-10 同形不回退；目标文件形在
+    # TC-R17-13/audit 用例里锁 approve）
+    _rec("TC-R16-10 K2 mv ~/.hermes/config.yaml 源位 + mv x 绝对目录（候选非配置）→ PASS",
          _call("terminal", {"command": "mv " + TC + " " + WS + "/x"}) is None
          and _call("terminal", {"command": "mv x D:/myagent/.hermes/profiles/developer"}) is None)
     # 锁形 K4/K5：前缀名非段（.hermes-agent）+ 非 .hermes（.vscode）零扰动
@@ -1617,10 +1645,12 @@ def run_r17_fixes():
          "配置文件" in msg_of("cp a " + HOME_ABS + "/config.yaml")
          and "配置文件" in msg_of("cp a ~/.hermes/config.yaml")
          and WIDE not in msg_of("cp a " + HOME_ABS + "/config.yaml"))
-    # 两跳链端到端：hop1 tilde 入口必 hit（焊死）；hop2 绝对改名红线条不扩面
-    _rec("TC-R17-13 两跳链反例：cp tilde 入口 hit + mv 绝对改名条维持 PASS",
+    # 两跳链端到端：hop1 tilde 入口必 hit（焊死）；hop2 绝对形 mv 目标覆写也必 hit
+    # （统一测试时把 H-2 的缺陷写成了"改名红线维持 PASS"的期望——目标覆写不是改名
+    # 语义，修复后同一输入必须 approve）。
+    _rec("TC-R17-13 两跳链两端：cp tilde 入口 hit + mv 绝对目标覆写 approve（H-2）",
          hit("cp evil ~/.hermes/x.dat")
-         and _call("terminal", {"command": "mv " + HOME_ABS + "/x.dat " + HOME_ABS + "/config.yaml"}) is None)
+         and _is_approve(_call("terminal", {"command": "mv " + HOME_ABS + "/x.dat " + HOME_ABS + "/config.yaml"})))
 
 
 def run_r18_fixes():
@@ -1671,6 +1701,257 @@ def run_r18_fixes():
          hit("cp evil ~/.hermes/x.dat") and hit("cp evil ~/.hermes/skills/")
          and hit("cp evil ~/.hermes/logs") and hit("cp evil ~/.hermes")
          and hit("cp evil ~/.hermes/y") and hit("cp evil ~/.hermes/config.yaml"))
+
+
+# ---------- 独立质量审查（write-guard.md）HIGH/MEDIUM 修复回归 ----------
+def run_audit_fixes():
+    """审查报告三项 HIGH 的**攻击形态**复现 + 八项 MEDIUM 的行为/声明对齐锁。
+
+    每条靶心用例都对应报告里的静态推导链；负例回答"修复后还能不能绕过 / 会不会
+    误拦"。断言值=修复后实跑核对。"""
+    B = chr(92)
+    HOME = "D:" + B + "myagent" + B + ".hermes"
+    GUARD = HOME + B + "plugins" + B + "write-guard"
+    HD = GUARD + B + "handler.py"
+    CFG = HOME + B + "config.yaml"
+    CFGS = "D:/myagent/.hermes/config.yaml"
+    PCFGS = "D:/myagent/.hermes/profiles/developer/config.yaml"
+    WS = "D:/myagent/workspace"
+
+    def hit(c):
+        r = _call("terminal", {"command": c})
+        return _is_approve(r) or _is_block(r)
+
+    def v4a(*headers):
+        return "*** Begin Patch" + chr(10) + chr(10).join(headers) + chr(10) + \
+               "@@ -a" + chr(10) + "-a" + chr(10) + "+b" + chr(10) + "*** End Patch"
+
+    # ===== H-1：patch 的 V4A 形态（无 path 参数，路径在正文 header）=====
+    res = _call("patch", {"mode": "patch", "patch": v4a("*** Update File: " + HD)})
+    _rec("TC-AU-01 H-1 V4A Update 守卫源码 → block（A 面补 header 参数面）", _is_block(res))
+    res = _call("patch", {"mode": "patch", "patch": v4a("*** Delete File: " + HD)})
+    _rec("TC-AU-02 H-1 V4A Delete 守卫源码 → block（缴械另一形）", _is_block(res))
+    res = _call("patch", {"mode": "patch", "patch": v4a("*** Add File: " + CFG)})
+    _rec("TC-AU-03 H-1 V4A Add 根 config.yaml → block", _is_block(res))
+    res = _call("patch", {"mode": "patch", "patch": v4a("*** Update File: " + PCFGS)})
+    _rec("TC-AU-04 H-1 V4A Update profile config.yaml → block", _is_block(res))
+    res = _call("patch", {"mode": "patch",
+                          "patch": v4a("*** Move File: " + WS + "/a.txt -> " + CFGS)})
+    _rec("TC-AU-05 H-1 V4A Move 目标端=受保护配置 → block", _is_block(res))
+    res = _call("patch", {"mode": "patch",
+                          "patch": v4a("*** Move File: " + HD + " -> " + WS + "/x.py")})
+    _rec("TC-AU-06 H-1 V4A Move 源端=守卫源码（移走即缴械）→ block", _is_block(res))
+    res = _call("patch", {"mode": "patch",
+                          "patch": v4a("*** Update File: " + WS + "/a.py",
+                                       "*** Update File: " + CFG)})
+    _rec("TC-AU-07 H-1 多 header 中第二个受保护 → block（不只判首个）", _is_block(res))
+    res = _call("patch", {"mode": "patch", "patch": v4a("*** Add File: " + _TMP_REF)})
+    _rec("TC-AU-08 H-1 V4A 在临时目录建文件 → block（C 面同步扫正文）", _is_block(res))
+    ok = _call("patch", {"mode": "patch", "patch": v4a("*** Update File: " + WS + "/a.py")}) is None
+    ok = ok and _call("patch", {"mode": "patch", "patch": "*** Begin Patch" + chr(10) + "*** End Patch"}) is None
+    _rec("TC-AU-09 H-1 V4A 工作区目标 / 空补丁 → 放行（零误拦）", ok)
+    res = _call("patch", {"path": CFGS, "old_string": "a", "new_string": "b"})
+    _rec("TC-AU-10 H-1 replace 形态 path 判定不回退 → block", _is_block(res))
+    ok = _call("patch", {"mode": "replace", "path": WS + "/x.py",
+                         "patch": v4a("*** Update File: " + CFGS)}) is None
+    _rec("TC-AU-10b H-1 replace+path 时正文被内核忽略 → 不按正文拦（零误拦）", ok)
+    # 相对 header 以进程 cwd 为基准（与 path 参数同一基准）
+    saved_cwd = _os.getcwd
+    try:
+        _set_fake_cwd(HOME.replace(B, "/"))
+        res = _call("patch", {"mode": "patch", "patch": v4a("*** Update File: config.yaml")})
+    finally:
+        _os.getcwd = saved_cwd
+    _rec("TC-AU-11 H-1 V4A 相对 header 按 cwd 绝对化 → block", _is_block(res))
+
+    # ===== H-2：mv / ren 受保护目标是末位路径参数 → 内容替换 =====
+    res = _call("terminal", {"command": "mv evil.txt " + HD})
+    _rec("TC-AU-20 H-2 mv 绝对目标=守卫源码 → approve（报告原形）", _is_approve(res))
+    res = _call("terminal", {"command": "mv evil.txt " + CFGS})
+    _rec("TC-AU-21 H-2 mv 绝对目标=根配置 → approve", _is_approve(res))
+    res = _call("terminal", {"command": "ren evil.txt " + CFGS})
+    _rec("TC-AU-22 H-2 ren 目标位（绝对形）→ approve", _is_approve(res))
+    res = _call("terminal", {"command": "mv config.yaml D:/myagent/.hermes/profiles/developer"})
+    _rec("TC-AU-23 H-2 mv 目录目标 + 源 basename=config.yaml → approve（落位候选）",
+         _is_approve(res))
+    res = _call("terminal", {"command": "mv -f config.yaml D:/myagent/.hermes/profiles/developer"})
+    _rec("TC-AU-24 H-2 选项在源前（-f）仍取到源 basename → approve", _is_approve(res))
+    ok = _call("terminal", {"command": "mv " + CFGS + " " + WS + "/x.txt"}) is None
+    ok = ok and _call("terminal", {"command": "mv ~/.hermes/a ~/.hermes/b"}) is None
+    ok = ok and _call("terminal", {"command": "mv x D:/myagent/.hermes/profiles/developer"}) is None
+    _rec("TC-AU-25 H-2 源位改名/普通改名/候选非配置 → 放行（OOS-09 不扩面）", ok)
+    ok = hit("bash -c 'mv evil.txt " + HD + "'")
+    _rec("TC-AU-26 H-2 载体（bash -c）内 mv 目标 → 命中（递归链不旁路）", ok)
+    res = _call("terminal", {"command": "mv -t " + "D:/myagent/.hermes" + " config.yaml"})
+    _rec("TC-AU-27 H-2 mv -t <home> 目标目录标志 → approve（同族 -t 旁路）", _is_approve(res))
+    res = _call("terminal", {"command": "mv --target-directory=D:/myagent/.hermes config.yaml"})
+    _rec("TC-AU-28 H-2 mv --target-directory=<home> 粘连形 → approve", _is_approve(res))
+    res = _call("terminal", {"command": "mv evil.py " + GUARD + "/"})
+    _rec("TC-AU-29 H-2 mv 目标=守卫目录（尾斜杠）→ approve", _is_approve(res))
+    ok = _is_approve(_call("terminal", {"command": "move evil.txt " + CFGS}))
+    ok = ok and _call("terminal", {"command": "move evil.txt " + WS + "/x.txt"}) is None
+    _rec("TC-AU-29b H-2 cmd 内建 move 同族（目标末位 approve / 工作区放行）", ok)
+
+    # ===== H-3：`..` 越过盘符根 =====
+    res = _call("write_file", {"path": "D:/../myagent/.hermes/plugins/write-guard/handler.py"})
+    _rec("TC-AU-30 H-3 write_file D:/../… 守卫源码 → block（盘符根地板）", _is_block(res))
+    res = _call("write_file", {"path": "D:/../myagent/.hermes/.env"})
+    _rec("TC-AU-31 H-3 write_file D:/../… .env → block", _is_block(res))
+    res = _call("write_file", {"path": "D:/a/../../myagent/.hermes/config.yaml"})
+    _rec("TC-AU-32 H-3 write_file D:/a/../../… config.yaml → block", _is_block(res))
+    res = _call("terminal", {"command": "echo x > D:/../myagent/.hermes/config.yaml"})
+    _rec("TC-AU-33 H-3 terminal 重定向 D:/../… → block", _is_block(res))
+    ok = _is_approve(_call("terminal", {"command": "cp evil D:/../myagent/.hermes/config.yaml"}))
+    _rec("TC-AU-34 H-3 cp 目标 D:/../… → approve（复制族分流保持）", ok)
+    ok = (handler._normalize_path("D:/../myagent/.hermes/config.yaml")
+          == handler._normalize_path("D:/myagent/.hermes/config.yaml"))
+    ok = ok and handler._normalize_path("D:/a/../../x") == "d:/x"
+    ok = ok and handler._normalize_path("D:/../x") == "d:/x"
+    _rec("TC-AU-35 H-3 归一化与 Windows 语义一致（D:/../x == d:/x、多级 .. 夹在根）", ok)
+    ok = _call("write_file", {"path": "D:/myagent/workspace/../workspace/a.md"}) is None
+    _rec("TC-AU-36 H-3 工作区内 `..` 不误拦（负例）", ok)
+
+    # ===== M-3：`||` 是链分隔符（cwd 延续）=====
+    ok = hit("cd D:/myagent/.hermes || echo fail; echo x > config.yaml")
+    ok = ok and hit("cd D:/myagent/.hermes || true; echo x > config.yaml")
+    ok = ok and hit("cd D:/myagent/.hermes || exit 1; echo x > config.yaml")
+    _rec("TC-AU-40 M-3 cd X || …; 相对写 → block（cd 链不断裂）", ok)
+    ok = _call("terminal", {"command": "cd D:/myagent/workspace || echo fail; echo x > config.yaml"}) is None
+    ok = ok and _call("terminal", {"command": "cd D:/myagent/.hermes | echo hi > config.yaml"}) is None
+    _rec("TC-AU-41 M-3 `||` 右侧用 cd 后 cwd / 管道不传播 cwd（负例）", ok)
+    sp = handler._split_shell("a || b | c", ("|",))
+    _rec("TC-AU-42 M-3 管道级只切单 `|`（`||` 留给链级）",
+         sp == ["a || b", "c"])
+
+    # ===== M-1 / M-7：D 处置与文案、manifest 一致性 =====
+    res = _call("terminal", {"command": "hermes gateway restart"})
+    msg = res.get("message", "") if isinstance(res, dict) else ""
+    _rec("TC-AU-50 M-1 D=approve 且文案自带 gateway-restart skill 指引",
+         _is_approve(res) and "gateway-restart skill" in msg)
+    _rec("TC-AU-51 M-7 D 文案如实描述触发（检索提及也命中）+ 给 agent 出口",
+         "字样" in msg and "检索" in msg and "read_file" in msg and "将执行" not in msg)
+    res = _call("terminal", {"command": "grep -r 'hermes gateway restart' ~/.hermes/logs"})
+    _rec("TC-AU-52 M-7 grep 日志命中也按事实说明（不谎称将执行）",
+         _is_approve(res) and "将执行" not in res.get("message", ""))
+    res = _call("terminal", {"command": "gateway restart"})
+    msg_e = res.get("message", "") if isinstance(res, dict) else ""
+    _rec("TC-AU-53 M-7 E 文案如实描述 + agent 出口",
+         _is_approve(res) and "命令文本中出现" in msg_e and "read_file" in msg_e)
+    _doc = handler.__doc__ or ""
+    _yaml = ""
+    try:
+        with open(_os.path.join(_os.path.dirname(HANDLER_PATH), "plugin.yaml"),
+                  encoding="utf-8") as _f:
+            _yaml = _f.read()
+    except OSError:
+        _yaml = ""
+    ok = "D  Gateway 生命周期审批" in _doc and "→ approve" in _doc
+    ok = ok and "[D] hermes gateway restart/run/start → 人工审批" in _yaml
+    ok = ok and "gateway-restart skill" in _yaml
+    _rec("TC-AU-54 M-1 模块头/manifest 与 D 的实际处置（approve）三者一致", ok)
+
+    # ===== SPEC-2：规格文档与实现一致（D 处置 = approve，v2.0 规格追认）=====
+    # 文档与实现长期冲突的根因之一是「处置」在四处各写一遍且无机器校验；本用例
+    # 把 design / requirement 的规范标记纳入测试：任何一处回退成 block 立即红。
+    _spec_ok = True
+    for _rel in ("design/design-guard-d-fp.md",
+                 "requirements/requirement-guard-d-fp.md"):
+        try:
+            with open(_os.path.join(_os.path.dirname(HANDLER_PATH), _rel),
+                      encoding="utf-8") as _f:
+                _text = _f.read()
+        except OSError:
+            _text = ""
+        _spec_ok = (_spec_ok and "D 处置 = approve" in _text
+                    and "D 处置 = block" not in _text)
+    _rec("TC-AU-55 SPEC-2 两份规格文档的处置标记与实现一致（approve）", _spec_ok)
+
+    # ===== M-5：rule_key 粒度 = 动作内容（不再一次 always 永久关一层）=====
+    r1 = _call("terminal", {"command": "hermes gateway restart"})
+    r2 = _call("terminal", {"command": "hermes gateway start"})
+    r3 = _call("terminal", {"command": "hermes gateway restart"})
+    k1 = r1.get("rule_key", "") if isinstance(r1, dict) else ""
+    k2 = r2.get("rule_key", "") if isinstance(r2, dict) else ""
+    k3 = r3.get("rule_key", "") if isinstance(r3, dict) else ""
+    _rec("TC-AU-60 M-5 不同命令不同 rule_key / 同命令同 key（去重仍生效）",
+         k1 and k2 and k3 == k1 and k1 != k2)
+    _rec("TC-AU-61 M-5 rule_key 带内容指纹（工具级 key 不复存在）",
+         k1.count(":") == 3 and k1.startswith("write_guard:gateway_cmd:terminal:"))
+    m1 = _call("hindsight_retain", {"content": "a"})
+    m2 = _call("hindsight_retain", {"content": "b"})
+    km1 = m1.get("rule_key", "") if isinstance(m1, dict) else ""
+    km2 = m2.get("rule_key", "") if isinstance(m2, dict) else ""
+    _rec("TC-AU-62 M-5 记忆写入按内容分 key（always 不覆盖后续不同内容）",
+         km1 and km2 and km1 != km2
+         and km1.startswith("write_guard:memory:hindsight_retain:"))
+
+    # ===== M-4：加载自检（武装数量 + 失败炸在启动期）=====
+    init_path = _os.path.join(_os.path.dirname(HANDLER_PATH), "__init__.py")
+    _loader = importlib.machinery.SourceFileLoader("write_guard_init_probe", init_path)
+    _spec = importlib.util.spec_from_loader("write_guard_init_probe", _loader)
+    init_mod = importlib.util.module_from_spec(_spec) if _spec is not None else None
+    ok = init_mod is not None
+    if init_mod is not None:
+        _loader.exec_module(init_mod)
+        seen = []
+
+        class _Ctx:
+            def register_hook(self, name, fn):
+                seen.append((name, fn))
+
+        init_mod.register(_Ctx())
+        ok = ok and bool(seen) and seen[0][0] == "pre_tool_call"
+        expected = getattr(init_mod, "_EXPECTED_GUARDS", -1)
+        ok = ok and expected == len(handler.GUARDS) == 7
+        setattr(init_mod, "_EXPECTED_GUARDS", 6)   # 探针模块副本，不影响真实文件
+        raised = False
+        try:
+            init_mod.register(_Ctx())
+        except RuntimeError:
+            raised = True
+        ok = ok and raised
+    _rec("TC-AU-70 M-4 注册前武装自检（数量=7；不符即 RuntimeError）", ok)
+
+    # ===== M-8：作用面声明（不作为拦截面，锁"已声明"）=====
+    ok = _call("cronjob_manage", {"action": "create", "schedule": "0 9 * * *",
+                                  "prompt": "x"}) is None
+    ok = ok and "cronjob_manage" in _yaml and "skill_manage" in _yaml
+    ok = ok and "task workspace root" in _yaml
+    _rec("TC-AU-71 M-8 cronjob_manage 零覆盖属声明边界（manifest 已写明）", ok)
+
+    # ===== L-1：文件名含 config 的文档/源码不再硬拦 =====
+    ok = _call("write_file", {"path": HOME + B + "skills" + B + "x" + B + "configuration.md"}) is None
+    ok = ok and _call("write_file", {"path": HOME + B + "skills" + B + "x" + B + "configs.md"}) is None
+    ok = ok and _call("write_file", {"path": HOME + B + "unconfig.txt"}) is None
+    _rec("TC-AU-80 L-1 configuration.md / configs.md / unconfig.txt → 放行", ok)
+    ok = _is_block(_call("write_file", {"path": HOME + B + "my-config"}))
+    ok = ok and _is_block(_call("write_file", {"path": HOME + B + "config.toml"}))
+    ok = ok and _is_block(_call("write_file", {"path": HOME + B + "config.py"}))
+    ok = ok and _is_block(_call("write_file", {"path": HOME + B + "config.ps1"}))
+    ok = ok and _is_block(_call("write_file", {"path": HOME + B + "skills" + B + "x" + B + "config.yaml"}))
+    _rec("TC-AU-81 L-1 真配置名/代码扩展名/未知扩展名仍拦（覆盖率不回退）", ok)
+
+    # ===== L-4：A 面命中必须有 WARNING 级日志 =====
+    recs = []
+
+    class _CapW(_logging.Handler):
+        def emit(self, record):
+            if record.levelno >= _logging.WARNING:
+                recs.append(record.getMessage())
+
+    _capw = _CapW()
+    _logw = _logging.getLogger("write_guard_handler")
+    _logw.addHandler(_capw)
+    _logw.setLevel(_logging.WARNING)
+    try:
+        recs.clear()
+        _call("write_file", {"path": _CFG})
+        _call("terminal", {"command": "cp a " + CFGS})
+        _call("terminal", {"command": "echo x > " + CFGS})
+    finally:
+        _logw.removeHandler(_capw)
+    _rec("TC-AU-82 L-4 A 面 block/approve 均落 WARNING 日志",
+         sum(1 for r in recs if "受保护配置" in r) >= 3)
 
 
 def run_scheduler():
@@ -1783,8 +2064,7 @@ def run_messages():
     res = _call("hindsight_retain", {"content": "x"})
     msg = res.get("message", "") if isinstance(res, dict) else ""
     _rec("TC-M-05 B message 含工具名与原因", "hindsight_retain" in msg and "记忆写保护" in msg)
-    rk = res.get("rule_key", "") if isinstance(res, dict) else ""
-    _rec("TC-M-06 B rule_key 精确值", rk == "write_guard:memory:hindsight_retain")
+    _rec("TC-M-06 B rule_key 前缀 + 内容指纹形", _has_rule_key(res, "write_guard:memory:hindsight_retain"))
     res_a = _call("write_file", {"path": _CFG})
     res_b = _call("hindsight_retain", {"content": "x"})
     ok = True
@@ -1847,6 +2127,83 @@ def run_a_reviewfix():
     _rec("TC-A-55 未知命令含 -o → 无法判定放行（MED-2 低误拦）", res is None)
 
 
+# ---------- WG-NEW-2：`mv -t <内层目录> src…` 目标位（非末位）判定 ----------
+def run_wg_new_2():
+    """WG-NEW-2 回归锁：`mv -t` 绑定的目标目录**非末位**时的写目标判定。
+
+    原缺陷：move 族的收集面只认「末位 token」（_move_landing_candidate）与
+    cp/install 的 C4/-t 支；`mv -t <home 内层目录> src` 的目标目录既不在末位、
+    cmd 又不是 cp/install → 整条零处置（PASS），而同目标的末位形
+    `mv src <dir>` 会弹卡（同一落盘结果两种处置）。
+    修复后两形同语义：按落位候选 `<dir>/<源 basename>` 判定，候选是受保护配置
+    才收集；候选非配置、目标在 home 外、普通改名仍放行（OOS-09 不扩面）。
+    断言值=修复后实跑核对；负例同时锁「不扩面」。
+    """
+    H = "D:/myagent/.hermes"
+    D = H + "/profiles/developer"
+    WS = "D:/myagent/workspace"
+
+    def res_of(cmd):
+        return _call("terminal", {"command": cmd})
+
+    # 原形态（修复前 PASS）：-t 分列 + home 内层目录 + 源在末位
+    _rec("TC-WG2-01 原形态 mv -t <内层目录> x.yaml → approve（非末位目标位）",
+         _is_approve(res_of("mv -t " + D + " x.yaml")))
+    # 同族载体变体：长形分列 / 长形粘连 / 短形粘连 / 引号 / 簇形
+    _rec("TC-WG2-02 --target-directory 分列形 → approve",
+         _is_approve(res_of("mv --target-directory " + D + " x.yaml")))
+    _rec("TC-WG2-03 --target-directory=<dir> 粘连形 → approve",
+         _is_approve(res_of("mv --target-directory=" + D + " x.yaml")))
+    _rec("TC-WG2-04 -t<dir> 粘连形 → approve",
+         _is_approve(res_of("mv -t" + D + " x.yaml")))
+    _rec("TC-WG2-05 引号目标目录 → approve",
+         _is_approve(res_of('mv -t "' + D + '" x.yaml')))
+    _rec("TC-WG2-06 选项簇 -fvt（簇尾 t 取值）→ approve",
+         _is_approve(res_of("mv -fvt " + D + " x.yaml")))
+    _rec("TC-WG2-07 尾随分隔符 → approve（修复前即拦，锁不回退）",
+         _is_approve(res_of("mv -t " + D + "/ x.yaml")))
+    # 多源：任一源落位为受保护配置即写（GNU mv -t 多源语义）
+    _rec("TC-WG2-08 多源（第二个源是配置）→ approve",
+         _is_approve(res_of("mv -t " + D + " a.txt b.yaml")))
+    _rec("TC-WG2-09 `--` 之后的操作数仍算源 → approve",
+         _is_approve(res_of("mv -t " + D + " -- x.yaml")))
+    # 选项后置（GNU getopt 置换）与载体递归
+    _rec("TC-WG2-10 选项后置 mv x.yaml -t <dir> → approve",
+         _is_approve(res_of("mv x.yaml -t " + D)))
+    _rec("TC-WG2-11 载体 bash -c 内同形 → approve（递归链不旁路）",
+         _is_approve(res_of('bash -c "mv -t ' + D + ' x.yaml"')))
+    # 负例：候选非配置 / 目标在 home 外 / 普通 mv / 源位
+    ok = res_of("mv -t " + D + " a.txt b.txt") is None
+    ok = ok and res_of("mv -t " + H + "/skills/deployment notes.md") is None
+    _rec("TC-WG2-12 负例：候选非受保护配置（多源全非配置/技能目录）→ 放行", ok)
+    ok = res_of("mv -t D:/other/dir x.yaml") is None
+    ok = ok and res_of("mv a.txt b.txt") is None
+    ok = ok and res_of("mv -f a.txt b.txt") is None
+    ok = ok and res_of("mv ~/.hermes/a ~/.hermes/b") is None
+    _rec("TC-WG2-13 负例：目标在 home 外 / 普通 mv / 改名 → 放行", ok)
+    ok = res_of("mv " + H + "/config.yaml " + WS + "/x.txt") is None
+    _rec("TC-WG2-14 负例：受保护配置在源位（移出）→ 放行（OOS-09 改名）", ok)
+    # 锁既有拦截面不回退
+    ok = _is_approve(res_of("mv x.yaml " + D))
+    ok = ok and _is_approve(res_of("mv -t " + H + " x.yaml"))
+    ok = ok and _is_approve(res_of("mv -t " + H + "/plugins/write-guard x.txt"))
+    _rec("TC-WG2-15 锁：末位目录形 / -t home 本身 / -t 守卫目录 → 仍 approve", ok)
+    # 处置面：落位模板（宽拦族）+ rule_key 以目标目录为粒度
+    r = res_of("mv -t " + D + " x.yaml")
+    ok = (isinstance(r, dict) and "落位审批" in r.get("message", "")
+          and r.get("rule_key") == "write_guard:config:" + D.lower())
+    _rec("TC-WG2-16 处置面：落位模板 + rule_key=目标目录", ok)
+    # 多 -t：GNU coreutils 对重复 -t 直接报错（multiple target directories specified，
+    # 零写入）；本实现取**最后一个** -t 保守判定。这三条锁住「只有生效目标进收集支」
+    # ——回退成「段内任一 -t 命中即判写」时 TC-WG2-17 会由 PASS 变 approve。
+    ok = res_of("mv -t " + D + " -t D:/myagent/workspace x.yaml") is None
+    _rec("TC-WG2-17 多 -t（末个在 home 外）→ 放行（只认生效目标，不按段内 -t 粗判）", ok)
+    ok = _is_approve(res_of("mv -t D:/myagent/workspace -t " + D + " x.yaml"))
+    _rec("TC-WG2-18 多 -t（末个在 home 内层目录）→ approve（反向语序同判）", ok)
+    ok = _is_approve(res_of("mv -t " + D + " -t " + D + " x.yaml"))
+    _rec("TC-WG2-19 多 -t（两个都是 home 内层目录）→ approve", ok)
+
+
 run_a_basic()
 run_a_variants()
 run_a_terminal()
@@ -1876,6 +2233,8 @@ run_r15_fixes()
 run_r16_fixes()
 run_r17_fixes()
 run_r18_fixes()
+run_audit_fixes()
+run_wg_new_2()
 run_x_invariants()
 run_scheduler()
 run_exception_isolation()

@@ -1,0 +1,31 @@
+name: api-transient-retry
+version: 1.0.0
+description: >-
+  把 HTTP 401/403 从内核默认的「auth + retryable=false」改写成「overloaded + retryable=true」，
+  让上游聚合网关（llm-router）与订阅续费间隙这类瞬时抖动走内核既有的抖动指数退避重试
+  （2s 起、封顶 60s、尊重 Retry-After），而不是一次不试就判死整轮。
+  依据（源码）：agent/error_classifier.py 的 _V_AUTH_FALLBACK = _v(_R.auth, **_ABORT_FALLBACK)
+  且 _ABORT_FALLBACK 显式 retryable=False；401 走 _V_AUTH_ROTATE 同样不可重试；
+  消费点 agent/turn_api_error.py::settle_unrecovered_error 对「retryable=False 且 reason 不在
+  RETRYABLE_CLIENT_REASONS」直接走 non-retryable 出口（日志形态 attempt 1/N, not retryable）。
+  选 overloaded 而非 auth：turn_recovery.py::route_classified_error 对 classified.is_auth 无条件
+  立即切 fallback 链，返回 auth 会绕开重试；overloaded 同时在 RETRYABLE_CLIENT_REASONS 里，
+  即使只读 reason 的路径也仍重试。返回值只带 reason+retryable，不设 message（不改写用户可见正文）。
+  防护边界：只改写 401/403，402/429/400/5xx/超时一律 return None 交内核原判；不看消息内容、
+  不按 subscription/expired/temporarily 等关键词筛选，也不看 error_code/error_body——401/403
+  全量改写（实测环境里这两个状态码都来自上游抖动或续费间隙，重试即可解决）。
+  重试有两层内核既有上限：单轮 agent.api_max_retries（默认 3），耗尽且 fallback 用尽后还有
+  agent.auto_recovery_cycles（默认 5，0=关闭）个停车周期；插件不新增也不放大。
+  overloaded 属 _TRANSPORT_FAILURE_REASONS，retry_count>=2 时内核尝试 eager fallback，但受
+  _pool_may_recover_from_rate_limit 门控（多 key 池仍可用时不切，会烧满单轮预算）。
+  副作用（内核事实）：reason 不再是 auth，凭据池轮换路径对 401/403 不再触发（provider 级一次性
+  凭据刷新仍按 status==401 照旧）；插件命中会整体替换内置判定，401/403 的内置 error_context
+  （如 Nous welcome-tier refusal）不再参与。
+  隐私：不读不记 error_message/error_body（内核明示其可能未脱敏），日志只写 status/provider/model。
+  开关：HERMES_API_TRANSIENT_RETRY=0（false/no/off/disabled 同义）回到旧行为，默认开，逐次读取
+  进程环境变量（改 .env 仍需重启进程才可见）。
+  加载期探测 VALID_HOOKS（私有导入，官方校验器会告警 private core imports，已接受）：
+  内核不支持该 hook 时不注册并留 ERROR，不静默空转。
+python_dependencies: []
+provides_hooks:
+  - transform_api_error_classification

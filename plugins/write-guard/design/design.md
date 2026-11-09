@@ -2,7 +2,7 @@
 
 > ⚠️ **时点快照（2026-09-17）**：本文的守卫顺序 [C,A,B]、A 项 approve 处置、
 > 保护范围（config 子串）等已被 **2026-09-21 用户决策集**修订——现行权威见
-> `requirements/requirement-20260921.md`（需求增量）与 `reviews/CHANGELOG-20260921.md`
+> `requirements/requirement-decision-set.md`（需求增量）与 `reviews/CHANGELOG.md`
 >（修订史）。本文正文不回改（review-001/002 按编号引用其中内容），仅供追溯
 > v1.1 设计推理使用。
 
@@ -12,7 +12,7 @@
 | 日期 | 2026-09-17 |
 | 产出角色 | 设计子智能体（独立产出，满足 CON-06） |
 | 流程约束 | REQUIREMENT / DESIGN / CODE_REVIEW 三个环节必须由独立子智能体分别完成（CON-06）；本阶段只产出设计文档，不写实现代码 |
-| 上游依据 | requirement.md v1.1（已 PASS，唯一权威需求依据）；review2.md（复审 PASS，3 条 LOW 非阻断建议）；review.md（设计评审 PASS：3 MED + 5 LOW，本版 DESIGN_FIX 已全部落实，见修订记录与 §8.4）；handler.py / test_handler.py（现有实现基线）；design-20260917.md（主 Agent 初步设计，仅参考） |
+| 上游依据 | requirement.md v1.1（已 PASS，唯一权威需求依据）；review2.md（复审 PASS，3 条 LOW 非阻断建议）；review.md（设计评审 PASS：3 MED + 5 LOW，本版 DESIGN_FIX 已全部落实，见修订记录与 §8.4）；handler.py / test_handler.py（现有实现基线）；dev-tools/legacy/design-initial-draft.md（主 Agent 初步设计，仅参考） |
 | 关联文档 | `D:\myagent\workspace\write-guard\design\design.md`（本文档）；实现与评审由后续独立子智能体完成 |
 
 ---

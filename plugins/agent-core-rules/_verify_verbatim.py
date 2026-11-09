@@ -21,7 +21,7 @@ RULES = Path(r"D:/myagent/workspace/rules/.hermes.md")
 raw = RULES.read_text(encoding="utf-8")
 file_text = raw.lstrip("\ufeff")   # 与插件一致的读取方式（不 strip）
 
-injected = m._load_rules({"profile_name": "default"})
+injected = m._load_rules({"profile_name": "default", "profile_resolved": True})
 
 print("=== 1. 注入正文结构 ===")
 print(f"  注入总长: {len(injected)} 字符")

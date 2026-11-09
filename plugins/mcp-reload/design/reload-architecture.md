@@ -4,6 +4,30 @@
 > 本轮研究日期：2026-09-28（前一轮 2026-09-27/28 已产出初稿，本轮逐条实读源码复核、补全并修订）
 > 范围：Hermes 侧 MCP 工具丢失与重载链路。**服务端（1MCP 聚合器）已实测健康（tools/list 返回 30 个工具、后端 4/4 connected），不是问题源**，本文不展开。
 
+## 文档状态与修订留痕
+
+本文是架构研究快照，不是当前实现的验收依据。引用前请注意三条已修订的边界：
+
+1. **检测签名必须加限定**：`get_mcp_status()` 的 `connected && tools==0` 只是**候选**，不是“本 bug 的
+   精确指纹”——它同时是合法零工具 server 与“session 已发布、工具名未写入”的连接中间态。
+   插件 v2.1 的命中定义是「本 profile 曾注册过工具的基线 + ≥2 次间隔 ≥5s 采样 + 持续 ≥30s」，
+   见 `requirements/requirement-full-reload.md` R1 与审查报告 HIGH-1/HIGH-3。
+2. **`plugin-compat` 名单背书已过期**：§4.3 / §5.1 A2 / §7 曾以“这些 MCP 函数在官方
+   plugin-compat 名单里”为插件依赖背书。当前内核已无该名单（`hermes_cli/plugin_compat.py`
+   自述该层已移除，`tools/mcp_tool.py` 不再有对应名单）。插件对这些符号的依赖**没有官方兼容
+   承诺**，运行期由 handler 的加载期能力探测兜底（缺符号 → 一次 WARNING + 自禁用）。
+3. **行号是当时快照**：文中所有 `file.py:NNN` 只对研究当天的 checkout 成立，复核一律以符号名
+   为准；不要把行号当契约。
+
+修订影响面：只改研究结论的适用边界与引用口径，不改变 §1 的因果链与 §2 的官方法链路分析；
+不涉及任何代码变更。
+
+为什么改：复核时发现这三处会被后来者当成“现行契约”直接引用——裸指纹会导致误触发、
+plugin-compat 名单已在内核中移除、行号随升级必然漂移；不先在文首收口，后续审查会继续
+引用过期结论。
+
+---
+
 ## 证据标注约定
 
 | 标记 | 含义 |
@@ -351,7 +375,7 @@ with _cache_lock:                                         # :2558
 
 | 层 | 载体 | 插件可达性 |
 |---|---|---|
-| MCP 连接表 / 注册表 | **模块级全局**：`from tools.mcp_tool import _servers, _lock, _server_visible_in_scope`（官方 `/reload-mcp` 自己就这么 import，`run_turn.py:2585`）；`tools.mcp_tool_discovery.*`、`tools.mcp_tool_lifecycle.*`、`tools.mcp_tool_agent.reprobe_tool_availability` | **可达**，且这些名字已在官方 plugin-compat 名单里（`tools/mcp_tool.py:716-751`：`discover_mcp_tools`/`get_mcp_status`/`has_registered_mcp_tools`/`reconnect_mcp_server`/`refresh_agent_mcp_tools`/`reprobe_tool_availability`/`shutdown_mcp_servers` 等，带 `warn_once` 兼容提示） |
+| MCP 连接表 / 注册表 | **模块级全局**：`from tools.mcp_tool import _servers, _lock, _server_visible_in_scope`（官方 `/reload-mcp` 自己就这么 import，`run_turn.py:2585`）；`tools.mcp_tool_discovery.*`、`tools.mcp_tool_lifecycle.*`、`tools.mcp_tool_agent.reprobe_tool_availability` | **可达**。~~这些名字已在官方 plugin-compat 名单里~~ ——**该背书已过期**：当前内核无此名单（见文首修订说明），依赖无官方兼容承诺，运行期靠能力探测 |
 | 会话 agent | `GatewayRunner._agent_cache` 实例属性 | 仅经 `pre_gateway_dispatch` 拿 runner |
 
 这决定了方案的分层：**注册表层的检测与修复，插件可以独立完成；会话层的即时刷新才需要 runner。**
@@ -360,10 +384,11 @@ with _cache_lock:                                         # :2558
 
 ## 5. 方案对比与推荐
 
-### 5.0 检测（只读、零副作用）——三个可直接用的签名
+### 5.0 检测（只读：不碰连接；会读配置与密钥文件，均带缓存）——三个可直接用的签名
 
 1. `tools.mcp_tool_discovery.get_mcp_status()`（`:672-727`，docstring：“Reads cached runtime state only; never connects”）【实读】：
-   - **本 bug 的精确指纹**：`status == "connected"` **且** `tools == 0`（`:709-719`：`live = server is not None and server.session is not None` → `status="connected"`、`entry["tools"] = len(server._registered_tool_names)`）。
+   - **候选指纹（不是判决）**：`status == "connected"` **且** `tools == 0`（`:709-719`：`live = server is not None and server.session is not None` → `status="connected"`、`entry["tools"] = len(server._registered_tool_names)`）。
+   - **必须二次判定**：该形态同时是合法零工具 server 与连接中间态（session 已发布、工具名未写入）。插件 v2.1 只在「本 profile 曾注册过工具的基线 + ≥2 次间隔 ≥5s 采样 + 持续 ≥30s」时才当事故；见 `requirements/requirement-full-reload.md` R1。
    - 对照：**被 park/断开的 server** 是 `session is None` → `live=False` → `status="configured"`（或 `failed`/`connecting`），`tools=0` —— 与本 bug **可区分**。
 2. `has_registered_mcp_tools()` 为 False 而 `mcp_servers` 里有 enabled 条目。
 3. `hermes mcp list`/banner 走的就是 `get_mcp_status`，因此该矛盾**已经对用户可见**，只是没人消费。
@@ -378,7 +403,7 @@ with _cache_lock:                                         # :2558
   - 两个入口都必须在 MCP loop 上执行：`server._schedule_tools_refresh()`（`mcp_tool_health.py:61-71`，内部 `asyncio.create_task`，从插件线程直接调会因为“无 running loop”失败）；或 `_run_on_mcp_loop(lambda: server._refresh_tools(), timeout=...)`（`mcp_tool_loop.py:148-184`，线程安全调度 + 轮询等待 + 超时，**它是阻塞调用**——只能在后台线程/executor 里跑，绝不能在 gateway 事件循环线程上同步调用，否则卡住整个网关）。
   - **官方测试背书**：`tests/tools/test_mcp_dynamic_discovery.py:168-185` `test_refresh_after_session_restored_succeeds` —— “注册表空 + session 活 → refresh 即回填 live 工具”【实读】。
   - 若回填后仍为 0（服务端此刻真的没工具），**不要空转**：降级到 A2。
-- **A2（次选）**：`tools.mcp_tool_loop.reconnect_mcp_server(server_name)`（`:201-206`，且在 plugin-compat 名单 `tools/mcp_tool.py:729`）—— 只重建**这一个** server 的传输；`_serve_session → _discover_tools → _register_discovered_tools_if_needed` 因 `_registered_tool_names` 为空而放行（`mcp_tool_transport.py:627,633`），**docstring 自陈 “a revival ... never comes back with zero tools”**（`:626`）【实读】。
+- **A2（次选）**：`tools.mcp_tool_loop.reconnect_mcp_server(server_name)`（`:201-206`）—— 只重建**这一个** server 的传输；~~在 plugin-compat 名单 `tools/mcp_tool.py:729`~~（**该背书已过期**，见文首修订说明）`_serve_session → _discover_tools → _register_discovered_tools_if_needed` 因 `_registered_tool_names` 为空而放行（`mcp_tool_transport.py:627,633`），**docstring 自陈 “a revival ... never comes back with zero tools”**（`:626`）【实读】。
   - 代价：该 server 短暂断连（HTTP 重连，无进程 spawn、无配置重读、无 OAuth 交互风险）；
   - **prompt cache 通常不失效**：工具名/结构不变 → `_publish_tool_snapshot` 返回 None（`mcp_tool_agent.py:84-85`）→ agent 的 tools[] 字节不变。
 - 共同优点：不动其它连接、不需要 runner、不需要 shutdown、作用域天然限于单 server。
@@ -410,7 +435,7 @@ with _cache_lock:                                         # :2558
 
 ### 5.3 推荐结论
 
-1. **检测**用 `get_mcp_status()` 的 `connected && tools==0` 签名（只读、低频巡检），命中才动。
+1. **检测**以 `get_mcp_status()` 的 `connected && tools==0` 为候选（只读、低频巡检），**必须**叠加“本 profile 曾有工具的基线 + 连续采样确认”；命中才动。裸签名不可直接当判决（见文首修订说明）。
 2. **修复**默认走**方案 A**（先 `_refresh_tools`，不成再 `reconnect_mcp_server`）；只有检测到“配置变了 / 连接状态本身异常（failed/connecting/parked）”才升级到**方案 B**。
 3. **会话层一律不碰**：注册表修好后，`has_registered_mcp_tools()` 转 True，运行中会话下个 turn prologue 自动追加（`turn_context.py:1024`，`preserve_prefix` 保前缀缓存），新会话构建期直接拿到。仅当要求“当前 turn 立即生效”才需要 runner 的 `refresh_cached_agents`。
 4. **并发与作用域**：与官方 reload 互斥（参照 `methods_tools.py:396` 的 `_mcp_reload_lock`）；multiplex 下按 profile scope 过滤 `_servers`。
@@ -475,7 +500,7 @@ with _cache_lock:                                         # :2558
 | 注册/注销 | `tools/mcp_tool_registration.py:76-111,394-408,442-448` | 实读 |
 | shutdown 语义（wildcard / pop key） | `tools/mcp_tool_lifecycle.py:133-219` | 实读 |
 | `reconnect_mcp_server`（公开 compat） | `tools/mcp_tool_loop.py:201-206`；别名 `tools/mcp_tool.py:729`；`_signal_reconnect :186-198`；`_run_on_mcp_loop :148-184` | 实读 |
-| plugin-compat 名单 | `tools/mcp_tool.py:716-751` | 实读 |
+| plugin-compat 名单（**已过期：当前内核无此名单**） | `tools/mcp_tool.py:716-751` | 实读（仅对当时 checkout） |
 | 每 turn 注册表→会话（含 gate） | `agent/turn_context.py:511-529,1024` | 实读 |
 | 压缩边界刷新（**无 gate**） | `agent/conversation_compression.py:159-166,3122` | 实读 |
 | refresh 内部 / pin 恢复 / 前缀合并 | `tools/mcp_tool_agent.py:32-42,63-93,96-138,141-148,194-238,241-264` | 实读 |

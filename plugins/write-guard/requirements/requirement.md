@@ -1,7 +1,7 @@
 # write-guard 插件扩展 — 需求文档（REQUIREMENT）
 
 > ⚠️ **时点快照（2026-09-17 / v1.1）**：处置动作与保护范围已被 2026-09-21
-> 决策修订，现行权威见 `requirement-20260921.md` + `../reviews/CHANGELOG-20260921.md`。
+> 决策修订，现行权威见 `requirement-decision-set.md` + `../reviews/CHANGELOG.md`。
 > 正文不回改（设计文档按编号引用本文 FR/AC/Q 条目）。
 
 | 项 | 值 |
@@ -12,7 +12,7 @@
 | 流程约束 | REQUIREMENT / DESIGN / CODE_REVIEW 三个环节必须由**独立子智能体**分别完成，禁止同一智能体跨环节产出（用户明确要求；另见 CON-06，对应 LOW-6） |
 | 范围 | write-guard 插件新增两个独立拦截项（配置写保护、记忆写保护），既有临时目录拦截保持行为不变；三个拦截项固定轮询顺序 [C, A, B]（用户决策，见 8.1 Q-01） |
 | 上游依据 | 用户需求原话（2026-09-17 及后续补充）；用户 5 项决策（2026-09-17 拍板，见 8.1）；编排层补充决策（见 8.1 Q-02 等）；Hermes 源码机制事实（已确认）；现有插件源码 |
-| 关联文档 | design-20260917.md（主 Agent 初步设计，仅参考；评审意见见第 9 节）；review.md（独立审查结论，9 条 findings 已于本次修订处理） |
+| 关联文档 | dev-tools/legacy/design-initial-draft.md（主 Agent 初步设计，仅参考；评审意见见第 9 节）；review.md（独立审查结论，9 条 findings 已于本次修订处理） |
 
 ## 修订记录
 
@@ -194,7 +194,7 @@ write-guard 是单一 `pre_tool_call` 插件（`plugin.yaml` 声明 `provides_ho
 
 ---
 
-## 9. 对 design-20260917.md 的评审意见（供 DESIGN / CODE_REVIEW 阶段参考）
+## 9. 对 dev-tools/legacy/design-initial-draft.md 的评审意见（供 DESIGN / CODE_REVIEW 阶段参考）
 
 1. **需求与设计混写**：该文档第 5 节直接给出 handler.py 结构、守卫函数命名、正则、rule_key 具体值等实现细节，属设计决策，应由 DESIGN 阶段产出；本需求文档已将其剥离为 FR/NFR/约束。
 2. **轮询顺序**：原文档第 5.2 节默认采用 [C, A, B]，现已由用户决策固定为 [C, A, B]（见 8.1 Q-01 已关闭），与最终决策一致，不再作为歧义。

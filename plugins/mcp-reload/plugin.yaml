@@ -1,13 +1,25 @@
+# requires_hermes 暂不填写：运行内核的 running_hermes_version() 返回 "unknown"（当前安装是
+# 代码目录 + 内容哈希环境，不带可解析的发布版本）。version_satisfies() 对不可解析的当前版本
+# 是放行的，写任何区间都既无法验证、也不会真正生效，只会制造"已被版本门保护"的错觉。
+# 运行期保护由 handler 的加载期能力探测承担：缺 get_mcp_status / shutdown_mcp_servers /
+# reprobe_tool_availability / discover_mcp_tools / suppress_interactive_oauth 任一符号 →
+# 一次 WARNING + 自禁用；首选路径 _execute_mcp_reload 缺失 → 一条 WARNING + 走降级三步。
 name: mcp-reload
-version: 2.0.0
+version: 2.1.0
 description: >
-  Gateway 消息派发时只读检测 MCP 工具丢失指纹（get_mcp_status: connected && tools==0，
-  即“连接健康但注册表被清空”的丢工具事故形态），命中后自动执行官方全量重载自愈
-  （gateway._execute_mcp_reload: shutdown→reprobe→discover→refresh 全会话→transcript）。
-  每次 dispatch 只做轻量只读检测，未命中零动作；命中且未在 5 分钟节流窗内才触发，
-  插件自备互斥锁防并发重载；拿不到 gateway / 主 loop 不可用时降级为后台 daemon 线程三步
-  （shutdown+reprobe+discover，带 OAuth 抑制与 multiplex profile scope，不做 refresh，
-  依赖每 turn prologue 自动追回）。纯观察者：回调恒返回 None 且立即返回（create_task /
-  后台线程），绝不阻塞消息派发；重载失败打 WARNING 不崩溃，下个窗口自动重试。
+  Gateway 消息派发时只读检测 MCP 工具丢失指纹（连接健康但注册表被清空），命中后自动执行
+  官方全量重载自愈（gateway._execute_mcp_reload: shutdown→reprobe→discover→refresh 全会话→
+  transcript）。检测不是裸的 connected&&tools==0：只有本进程内曾注册过工具、随后持续
+  connected 且 tools==0 的 server 才算候选，并需跨 ≥5s 的连续采样确认、零工具状态持续 ≥30s（合法零工具 server
+  与“session 已发布、工具名未写入”的连接中间态都不触发）；连续 3 次重载无效后停止自动
+  重载并 WARNING。命中且未在 5 分钟节流窗内才触发；插件自备互斥锁仅串行化插件自身发起的
+  重载，与官方 /reload-mcp、config watcher 的并发为已知残留（内核内部锁保证数据安全）。
+  拿不到 gateway / 主 loop 不可用时降级为后台 daemon 线程三步（shutdown+reprobe+discover，
+  带 OAuth 抑制；multiplex 下按目标 profile 的 scope 拆除，解析不出 scope 就拒绝执行，
+  绝不做进程级通配拆除；不做 refresh，依赖每 turn prologue 自动追回）。纯观察者：回调恒
+  返回 None 且立即返回（create_task / 后台线程），绝不阻塞消息派发；触发/成功/放弃等关键
+  事件用 WARNING 落盘（logging.level=WARNING 下仍可核对），重载失败不崩溃。已知合法零工具
+  server 可用 plugins.entries.mcp-reload.settings.expected_zero_tool_servers 显式放行
+  （list 或逗号分隔字符串）。
 provides_hooks:
   - pre_gateway_dispatch

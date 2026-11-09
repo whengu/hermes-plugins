@@ -1,0 +1,23 @@
+name: terminal-path-isolation
+version: 1.0.0
+description: >-
+  终端子进程 PATH 零注入（运行时替换，不修改 Hermes 源码）。上游
+  pm.install.activate() 把私有工具店目录（$HERMES_HOME/tools/<pkg>：python/node/npm/
+  ripgrep/ffmpeg/cua-driver）插到进程 PATH 最前，pm.environments.activate_dependencies()
+  还会把依赖 venv 的 Scripts 目录加到进程 PATH；终端环境组装
+  tools.environments.local._make_run_env() 又经 _user_tools_first() →
+  pm.user_facing.user_facing_path() 把这些目录保留在终端子进程 PATH 里，导致终端
+  python/node/npm 解析到 Hermes 的 store 版本或 venv，而不是用户系统的 conda/nvm。
+  terminal 工具 Schema 没有 env 参数，pre_tool_call 的 modify 只能改工具参数、
+  改不到环境字典，因此在 register() 阶段把
+  tools.environments.local._user_tools_first 运行时替换为：剔除 store 根下全部
+  PATH 条目（含 Git Bash /d/... 形式）+ 剔除运行中 Hermes 自带 venv 的 Scripts/bin
+  （仅在能证明位于 $HERMES_HOME 或源码树下时，用户自己的 conda env 不碰），再把系统
+  Git Bash 的 coreutils 目录补回最前（非登录 bash -c 需要 cat/mktemp/mv），其余用户
+  条目顺序不变。覆盖 LocalEnvironment._run_bash、
+  ProcessRegistry._spawn_env（PTY/process_manage）、file_operations_search（rg）；
+  不动 Hermes 进程自身 os.environ，不动非终端子进程。卸载时恢复原函数。目标函数被
+  上游改名/删除时先退到 _make_run_env 包装层，两层都没有则大声告警并保持上游行为
+  （不静默假生效）。
+python_dependencies: []
+provides_hooks: []

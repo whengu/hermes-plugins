@@ -30,7 +30,8 @@ all_ok = True
 for cwd in [r"D:\Project\guwh", r"C:\Users\guwh", r"D:\myagent\workspace", r"D:\myagent\workspace\rules"]:
     for plat in ["subagent", "cli"]:
         info = {"session_id": "test", "model": "m", "provider": "p",
-                "platform": plat, "cwd": cwd, "profile_name": "default"}
+                "platform": plat, "cwd": cwd, "profile_name": "default",
+                "profile_resolved": True}
         rendered = mgr.render_system_prompt_sections(info)
         body = next((r.content for r in rendered if r.id == "agent-core-rules"), "")
         ok = rules in body

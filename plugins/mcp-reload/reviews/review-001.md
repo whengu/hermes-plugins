@@ -1,7 +1,12 @@
 # mcp-reload 第一轮 CODE_REVIEW 结论（review-001）
 
+> **已作废（v1 评审，不适用于当前实现）**：本文评审的是 2026-09-27 的 v1 设计
+> （`on_session_start` / `post_auxiliary_call` 注册、`_resolve_agent` 取 agent）。
+> 该实现已被 v2「全量重载」方案整体取代，当前代码见 `plugins/mcp-reload/handler.py`（v2.1）
+> 与 `requirements/requirement-full-reload.md`。本文的 PASS 结论**不得**作为 v2 的放行依据。
+
 **审查对象**：从零开发的 mcp-reload 插件（handler.py / __init__.py / plugin.yaml / test_handler.py）
-**审查方式**：独立只读子智能体，逐条对照需求文档 requirement-20260927-mcp-reload.md
+**审查方式**：独立只读子智能体，逐条对照需求文档 requirement-session-reload.md
 **审查时间**：2026-09-27
 
 ## 结论：PASS（无阻塞项）

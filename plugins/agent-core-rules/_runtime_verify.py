@@ -19,7 +19,8 @@ rules_text = RULES.read_text(encoding="utf-8").strip()
 
 print(f"规则文件: {len(rules_text)} 字符 / {RULES.stat().st_size} 字节\n")
 
-SESSION_INFO = {"profile_name": "default", "platform": "cli", "cwd": r"D:\myagent\workspace"}
+SESSION_INFO = {"profile_name": "default", "profile_resolved": True,
+                "platform": "cli", "cwd": r"D:\myagent\workspace"}
 
 print("=== 1. 真实渲染 plugin sections ===")
 sections = render_system_prompt_sections(SESSION_INFO)

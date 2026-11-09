@@ -1,14 +1,21 @@
 name: write-guard
-version: 1.4.4
+version: 1.6.0
 description: >-
-  Hermes 工具调用前置守卫，七项拦截：[D] 禁止直接调用 hermes gateway restart/run/start
-  （须走 gateway-restart skill）；[C] 命令/代码/路径引用系统临时目录（/tmp、\Temp、$TEMP 等）
-  即拦截（5 项纯读取工具豁免）；[F] terminal/execute_code 的 command/code 参数出现
+  Hermes 工具调用前置守卫，七项拦截：[D] hermes gateway restart/run/start → 人工审批
+  （命中即弹审批卡，卡面含 gateway-restart skill 指引）；[C] 命令/代码/路径引用系统临时目录
+  （/tmp、\Temp、$TEMP 等）即拦截（5 项纯读取工具豁免；其余工具——含语义不明的只读调用——
+  按其字符串参数保守扫描）；[F] terminal/execute_code 的 command/code 参数出现
   py_compile 直接阻止（用户禁用，Python 代码检查请用 pyright）；[E] terminal/execute_code
   命令文本同时出现 gateway 与 start/restart/run/install/stop 任意一个（任意顺序、任意间隔、
   任意组合）需人工审批；[G] terminal/execute_code 的 command/code 参数出现
   codex 需人工审批；[A] HERMES_HOME 下配置文件写保护
-  （文件编辑工具直接截断，须走 safe-config-modify skill；cp 类写目标转人工审批）；
-  [B] 记忆写入需人工审批。
+  （文件编辑工具直接截断，须走 safe-config-modify skill；patch 的 V4A 形态按正文
+  *** Update/Add/Delete File: 与 *** Move File: 头路径同样判定；cp/mv 类写目标转人工审批；
+  execute_code 的 open(...,'w') 等写入形态直接截断）。作用面仅 write_file / patch /
+  terminal / execute_code 四个工具——cronjob_manage（写 cron/jobs.json）、skill_manage
+  （写 skills/**）等工具不在本守卫作用面；write_file/patch 的相对路径以进程 cwd 为判定基准
+  （内核实为 task workspace root）。[B] 记忆写入需人工审批。D/E/G/B 的审批 rule_key
+  含触发内容指纹：一次 "always" 只对同一条内容生效。实现按职责拆分在 write_guard_impl/
+  包内：部署必须整目录复制（只复制 __init__.py / handler.py / plugin.yaml 会导入失败）。
 provides_hooks:
   - pre_tool_call

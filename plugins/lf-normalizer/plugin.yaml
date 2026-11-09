@@ -6,10 +6,14 @@ description: >-
   .gitattributes 的 `* text=auto eol=lf` 标准背离，且 .sh 被转 CRLF 后在 bash 下直接不可用。
   本插件挂 post_tool_call 观察者：仅当 tool_name=skill_manage 时，用工具自身的
   _find_skill 解析出它刚操作的那一个 skill 目录，把目录内白名单文本文件
-  （.md .py .sh .json .yaml .yml .txt）的 CRLF/CR 归一为 LF。只写确实含 CR 的文件，
-  先读满并断言非空再以二进制写回并重读校验，校验不过原字节回滚；已 LF 的文件不打开
-  写句柄（幂等）。不扫盘、不跨 skill、不碰 plugins/；纯观察者，返回值恒 None，
-  任何异常只告警不外抛，绝不干扰被观察的工具调用。
+  （.md .py .sh .json .yaml .yml .txt）的 CRLF/CR 归一为 LF。后缀只是候选集，写入前
+  再做内容级判定：UTF-16/UTF-32（BOM 或含 NUL）与非 UTF-8 内容一律 skip，绝不改写。
+  只写确实含 CR 的文件，按 dev/ino/mtime/size 做新鲜度 CAS 并原子落位（临时文件 + fsync
+  + os.replace），校验不过只在确认盘上是自己那一份时才回滚；已 LF 的文件不打开写句柄
+  （幂等）。不扫盘、不跨 skill、不碰 plugins/；纯观察者，返回值恒 None，任何异常只告警
+  不外抛，绝不干扰被观察的工具调用。
+  边界：只覆盖即时写盘。skills.write_approval=true 时写入被暂存、真正落盘发生在
+  /skills approve 的回放路径（不经 model_tools，无 post_tool_call），该路径本插件不生效。
 python_dependencies: []
 provides_hooks:
   - post_tool_call

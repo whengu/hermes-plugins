@@ -5,7 +5,7 @@
 | 审查对象 | `D:\myagent\workspace\write-guard\requirements\requirement.md`（178 行） |
 | 审查角色 | 独立只读审查子智能体（不改动任何被审文件） |
 | 审查日期 | 2026-09-17 |
-| 参考材料 | handler.py、test_handler.py、design-20260917.md、Hermes 源码（D:\Project\guwh\hermes-agent） |
+| 参考材料 | handler.py、test_handler.py、dev-tools/legacy/design-initial-draft.md、Hermes 源码（D:\Project\guwh\hermes-agent） |
 | **总体结论** | **打回（需修订后复审）** |
 
 ---
@@ -70,7 +70,7 @@ Q-01~Q-06 质量高（顺序、execute_code、无法判定默认、always 粒度
 
 ### HIGH-1 — NFR-01 异常隔离无机制与验收保障（会导致新逻辑静默瘫痪既有拦截）
 - **位置**：NFR-01、FR-12、1.5 节、AC-08
-- **问题**：需求要求"任一拦截项的实现变更或内部异常不得影响其他拦截项的行为"，但 FR-12 的轮询机制描述（顺序执行、命中即返）未规定**守卫内部异常的处置语义**。对照已复核的源码事实：插件 hook 回调异常由 Hermes 捕获后**整个 hook 返回 None（放行）**（tool_executor.py `_pre_tool_block` except → None）。若设计按 design-20260917.md 5.2 节的裸 for 循环实现且不加项级捕获，则 A 或 B 任一守卫抛异常 → 整个 write-guard 失效 → **C 项临时目录保护被静默旁路（fail-open）**，直接违反用户"不得干扰之前的拦截"的核心约束，且任何现有测试都抓不住。安全插件的守卫异常要么 fail-closed（block）要么项级隔离后继续轮询，需求必须二选一并给出可验证标准。
+- **问题**：需求要求"任一拦截项的实现变更或内部异常不得影响其他拦截项的行为"，但 FR-12 的轮询机制描述（顺序执行、命中即返）未规定**守卫内部异常的处置语义**。对照已复核的源码事实：插件 hook 回调异常由 Hermes 捕获后**整个 hook 返回 None（放行）**（tool_executor.py `_pre_tool_block` except → None）。若设计按 design-initial-draft.md 5.2 节的裸 for 循环实现且不加项级捕获，则 A 或 B 任一守卫抛异常 → 整个 write-guard 失效 → **C 项临时目录保护被静默旁路（fail-open）**，直接违反用户"不得干扰之前的拦截"的核心约束，且任何现有测试都抓不住。安全插件的守卫异常要么 fail-closed（block）要么项级隔离后继续轮询，需求必须二选一并给出可验证标准。
 - **建议**：① FR-12 增补异常契约：每个守卫独立 try/except，异常记日志后**继续轮询后续守卫**（保证 C 不被旁路），或按项配置 fail-closed；② NFR-01 明确该机制为强制项；③ AC 增补异常注入用例：人为让守卫 A/B 抛异常，断言 C 仍按原行为 block、其余项互不影响、插件不整体失效；④ 注明与平台"hook 异常不阻塞"事实的关系（插件层必须自行兜住）。
 
 ### MED-2 — FR-04 路径等价类枚举不完整，存在可绕过写法

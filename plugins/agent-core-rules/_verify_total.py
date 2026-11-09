@@ -27,7 +27,7 @@ spec.loader.exec_module(m)
 
 print("  _kernel_limits():", m._kernel_limits())
 
-SESSION_DEFAULT = {"profile_name": "default"}
+SESSION_DEFAULT = {"profile_name": "default", "profile_resolved": True}
 text = m._load_rules(SESSION_DEFAULT)
 print("\n=== _load_rules ===")
 print("  长度:", len(text))
