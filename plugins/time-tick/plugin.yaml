@@ -1,0 +1,8 @@
+name: time-tick
+version: 1.0.1
+description: >-
+  按时间门槛向当前轮用户消息注入一行当前时刻（分钟精度 + 星期 + UTC 偏移）：
+  本会话首轮、本进程无该会话记录、或距上次注入满 15 分钟时各注入一次。
+  绝不改写历史消息、绝不动 system prompt、绝不每轮注入；无配置项、无斜杠命令。
+provides_hooks:
+  - pre_llm_call
