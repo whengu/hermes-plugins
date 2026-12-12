@@ -6,15 +6,16 @@ Hermes 自建插件统一项目（单一 git 仓库）。
 
 | 插件 | 目录 | 说明 |
 |---|---|---|
-| write-guard | plugins/write-guard/ | 工具调用前置守卫（终端命令/配置/记忆审批） |
-| toast-notify | plugins/toast-notify/ | 桌面通知 |
+| write-guard | plugins/write-guard/ | 工具调用前置守卫（终端命令/配置/记忆审批；含规则源文件 `workspace\rules\.hermes.md` 写入保护） |
+| toast-notify | plugins/toast-notify/ | 桌面通知（源码保留；**当前未部署**，config `disabled`，重新启用需另行部署） |
+| time-tick | plugins/time-tick/ | `pre_llm_call` 注入时钟行（默认 15 分钟刷新会话时间上下文） |
 | firecrawl-selfhosted | plugins/firecrawl-selfhosted/ | Firecrawl 搜索/提取 web provider；部署到 `plugins/web/firecrawl-selfhosted/`（manifest `web-firecrawl-selfhosted`） |
 | searchapi | plugins/searchapi/ | 元搜索 web search provider；部署到 `plugins/web/searchapi/`（manifest `web-searchapi`） |
-| agent-core-rules | plugins/agent-core-rules/ | 把规则文件完整注入 system prompt；按 session 的 profile 决定注入哪份规则，未登记的 profile 不注入（部署到任何 profile 都安全） |
+| agent-core-rules | plugins/agent-core-rules/ | 把规则文件完整注入 system prompt；按 session 的 profile 决定注入哪份规则，未登记的 profile 不注入（部署到任何 profile 都安全）；并放宽内核 section 预算，防止长规则被整段丢弃 |
 | lf-normalizer | plugins/lf-normalizer/ | post_tool_call 观察者：skill_manage 落盘后把该 skill 目录内文本文件行尾归一为 LF |
 | root-output-guard | plugins/root-output-guard/ | 工作区根目录产物守卫：工具调用若会直接在工作区根创建/覆盖文件或目录 → approve 请用户确认；写入任何子目录放行（判定 fail-open） |
-| terminal-path-isolation | plugins/terminal-path-isolation/ | 终端子进程 PATH 零注入（运行时替换内核函数，剔除 Hermes store/venv 目录）。**开发中，未部署**：源码与测试在仓库（`python test_handler.py`，结果现查），按「验收 PASS 后才部署」的流程暂不部署；含 `pre_llm_call` 会话内自检（TPI-3：非本插件接管时每会话提示一次，异常内部吞掉不外抛） |
-| api-transient-retry | plugins/api-transient-retry/ | `transform_api_error_classification`：HTTP 401/403 改写成 `overloaded` + `retryable`，走内核既有退避重试（其余状态码一律不干预；不改凭据轮换；`HERMES_API_TRANSIENT_RETRY=0` 可关闭） |
+| terminal-path-isolation | plugins/terminal-path-isolation/ | 终端子进程 PATH 零注入（运行时替换内核函数，剔除 Hermes store/venv 目录）；另剥离 Hermes 自有条目的 PYTHONPATH 污染并识别 PM 多代 environments 根。已部署到 default profile 并在网关验证接管；含 `pre_llm_call` 会话内自检（TPI-3：非本插件接管时每会话提示一次，异常内部吞掉不外抛） |
+| api-transient-retry | plugins/api-transient-retry/ | `transform_api_error_classification`：HTTP 401/403 改写成 `overloaded` + `retryable`，走内核既有退避重试（其余状态码一律不干预；不改凭据轮换；`HERMES_API_TRANSIENT_RETRY=0` 可关闭）。已部署 |
 | mcp-reload | plugins/mcp-reload/ | **WIP，未部署、勿启用**（设计/评审文档见其 `design/`、`reviews/`） |
 
 ## 目录结构
@@ -30,7 +31,8 @@ hermes-plugins/
     ├── write-guard/
     ├── toast-notify/
     ├── root-output-guard/
-    ├── terminal-path-isolation/   # 开发中，未部署
+    ├── terminal-path-isolation/
+    ├── time-tick/
     ├── firecrawl-selfhosted/   # 源码平铺；部署到 plugins\web\firecrawl-selfhosted\
     ├── searchapi/              # 源码平铺；部署到 plugins\web\searchapi\
     ├── agent-core-rules/
@@ -146,9 +148,9 @@ python selfcheck.py --list-files   # 只打印纳入检查的文件，核对收�
   目录级报错数会把交付文件的真实状态埋掉。需要看历史脚本基线时自行分开统计。
 - 环境解析失败时脚本**直接失败退出**（多份 `facts.json` 不猜、不挑 mtime 最新的）。
   宁可不出结果，也不给假绿灯。
-- `_archive/`、`dev-tools/`、`__pycache__/` 永不纳入。插件子目录里另有测试文件（如
-  `root-output-guard/tests/`）时，脚本会在输出里**点名披露**，不静默漏检；跑法按该插件的
-  README（unittest 布局用 `python -m unittest`）。
+- `_archive/`、`dev-tools/`、`__pycache__/` 永不纳入。插件子目录里的测试文件
+  （`root-output-guard/tests/`、`time-tick/tests/`）已由 `--tests` 纳入收集；最小同步集仍只含交付文件，
+  子目录测试只在源码仓跑、不随插件部署。
 
 **测试门禁口径**（`--tests`，与 `selfcheck.py` 头部注释是同一份约定）：
 

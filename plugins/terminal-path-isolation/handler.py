@@ -32,6 +32,10 @@
   含 Git Bash 的 ``/d/...`` 形式（仅用于比较，不改写原文）；
 * 再剔除**运行中 Hermes 自带 venv** 的 ``Scripts``/``bin`` 目录（仅在能证明它位于
   ``$HERMES_HOME`` 或 Hermes 源码树下时；用户自己的 conda env 不碰）；
+* （0.23.6+）同时包装 ``terminal_backends.local_pythonpath._get_hermes_site_packages``：
+  把安装目录下**所有**环境代的 venv ``site-packages`` 都算 Hermes 自有；上游
+  ``_finalize_child_env()`` 会在每个子进程 env 上剥掉它们，避免环境换代后旧代
+  ``PYTHONPATH`` 残留，让终端 ``import`` 命中 Hermes 私有包；
 * 再把系统 Git Bash 的 coreutils 目录补回最前（非登录 ``bash -c`` 需要
   cat/mktemp/mv，否则退出 127）；
 * 其余用户条目顺序与原文保持不变。
@@ -41,7 +45,9 @@
 ``file_operations_search``（rg 子进程）——它们最终都走 ``_user_tools_first``。
 
 不覆盖：Hermes 进程自身的 ``os.environ["PATH"]``（不动，Hermes 用绝对路径解析自己的
-工具）；非终端子进程 ``hermes_subprocess_env()``；docker/ssh 等远程后端。
+工具）；非终端子进程的 PATH（``hermes_subprocess_env()`` 的 PATH 不走
+``_user_tools_first``）；docker/ssh 等远程后端。PYTHONPATH 剥离对
+``_finalize_child_env()`` 覆盖的所有 spawn 面生效。
 
 ## 会话内自检（TPI-3）
 
@@ -58,6 +64,7 @@ plugin（本插件的 marker 属性还在）/ patch（源码里还有补丁指�
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import re
@@ -184,22 +191,36 @@ def strip_store_entries(path: str, extra_roots: list[str] | None = None) -> str:
     return _strip_forbidden(path, [*_store_roots(), *(extra_roots or [])])
 
 
-def _runtime_bin_roots() -> list[str]:
-    """运行中 Hermes 自带 venv 的脚本目录（Windows ``Scripts`` / POSIX ``bin``）。
+# PM 清单推导出的 venv 脚本目录缓存。读 facts.json 本身不贵，但热路径上每条终端
+# 命令都读一遍没必要，沿用与 store 根相同的 TTL 语义。
+_PM_ENV_ROOTS_TTL_SECONDS = 60.0
+_PM_ENV_ROOTS_CACHE: tuple[float, tuple[str, ...]] = (0.0, ())
+# PM venv site-packages 的跨代缓存（与 bin roots 同一个 TTL 语义）。
+_PM_ENV_SITE_CACHE: tuple[float, tuple[str, ...]] = (0.0, ())
+# 上面两个缓存各自扫描时的 homes 键（归一后的元组）。进程内 HERMES_HOME/profile
+# 变化时 homes 会变，TTL 未过期也不能沿用旧 home 的根——键不一致即重扫。
+# homes 键与 (时间戳, roots) 分开存，缓存元组的二元形态不变。
+_PM_ENV_ROOTS_CACHE_HOMES: tuple[str, ...] | None = None
+_PM_ENV_SITE_CACHE_HOMES: tuple[str, ...] | None = None
 
-    上游 ``pm/environments.activate_dependencies()`` 会把依赖 venv 的 ``Scripts`` 目录
-    **加到进程 PATH**（本地补丁把这一行注释掉了）。源码补丁被升级冲掉后，终端子进程
-    会继承它，``python`` 就解析到 Hermes venv 而不是系统 conda。
 
-    只剔除能证明属于 Hermes 的那一个：``sys.prefix`` 必须是 venv（``!= sys.base_prefix``）
-    且位于 ``$HERMES_HOME`` 或 Hermes 源码树之下。用户自己的 conda env 同样有
-    ``Scripts`` 目录，靠这条包含关系避免误删。
-    """
-    import sys
+def _homes_cache_key(homes: list[Path]) -> tuple[str, ...]:
+    """homes 的缓存键：每项归一成比较 key，顺序即 homes 的顺序。"""
+    keys: list[str] = []
+    for home in homes:
+        try:
+            keys.append(_norm_key(str(home)))
+        except (OSError, ValueError, TypeError):
+            keys.append(str(home))
+    return tuple(keys)
 
-    if sys.prefix == sys.base_prefix:
-        return []
-    prefix = Path(sys.prefix)
+
+# 上游 terminal_backends.local_pythonpath._get_hermes_site_packages 的原始函数（卸载用）。
+_PYTHONPATH_MARKER = "_terminal_path_isolation_site_packages_original"
+
+
+def _hermes_homes() -> list[Path]:
+    """有资格认定「属于 Hermes 自有」的父目录：``$HERMES_HOME`` 与 Hermes 源码树。"""
     homes: list[Path] = []
     home_env = os.environ.get("HERMES_HOME")
     if home_env:
@@ -209,15 +230,158 @@ def _runtime_bin_roots() -> list[str]:
 
         homes.append(Path(local.__file__).resolve().parents[2])
     except Exception:
-        logger.debug("terminal-path-isolation: 无法定位 Hermes 源码树，跳过 venv 目录判定", exc_info=True)
+        logger.debug("terminal-path-isolation: 无法定位 Hermes 源码树，仅用 $HERMES_HOME 判定归属", exc_info=True)
+    return homes
+
+
+def _owned_bin_dir(prefix: Path, homes: list[Path]) -> str | None:
+    """``prefix`` 能证明落在 Hermes 自有目录下时返回其脚本目录的归一 key，否则 None。
+
+    用户自己的 conda env 同样有 ``Scripts`` 目录，靠这条包含关系避免误删。
+    """
     bin_dir = prefix / ("Scripts" if os.name == "nt" else "bin")
     for home in homes:
         try:
             if prefix.resolve().is_relative_to(home.resolve()) and bin_dir.is_dir():
-                return [_norm_key(str(bin_dir))]
+                return _norm_key(str(bin_dir))
         except (OSError, ValueError):
             continue
-    return []
+    return None
+
+
+def _pm_env_bin_roots(homes: list[Path]) -> list[str]:
+    """PM 环境的 venv 脚本目录：清单当前项 + 安装目录下所有代。
+
+    生产形态的 gateway 由私有工具店的 python 启动（``tools/python-*/python.exe -m
+    hermes_cli.main … gateway run``），那时 ``sys.prefix == sys.base_prefix``，只看
+    解释器会一条都认不出来，而 ``activate_dependencies()`` 已经把 env venv 的 Scripts
+    追加进了进程 PATH。清单是权威登记，与用哪个解释器启动无关。
+
+    但清单只登记**当前**环境：环境换代后，长时间运行的进程 PATH 里仍可能留着上一代
+    venv，按清单剥离就会漏掉它，终端 ``python`` 从而解析到 Hermes 私有环境。安装目录
+    下的每个 ``environments/*/venv`` 也都是 Hermes 自有资产，因此一并枚举，覆盖换代
+    残留；``_owned_bin_dir`` 的归属校验保证不会误删用户自己的 conda env。
+    """
+    global _PM_ENV_ROOTS_CACHE, _PM_ENV_ROOTS_CACHE_HOMES
+    now = time.monotonic()
+    homes_key = _homes_cache_key(homes)
+    cached_at, cached = _PM_ENV_ROOTS_CACHE
+    if cached_at and _PM_ENV_ROOTS_CACHE_HOMES == homes_key and now - cached_at < _PM_ENV_ROOTS_TTL_SECONDS:
+        return list(cached)
+    roots: list[str] = []
+    home_env = os.environ.get("HERMES_HOME")
+    if home_env:
+        try:
+            manifests = sorted(Path(home_env).glob("installs/*/facts.json"))
+        except OSError:
+            logger.debug("terminal-path-isolation: installs/*/facts.json 枚举失败", exc_info=True)
+            manifests = []
+        for manifest in manifests:
+            try:
+                environment = json.loads(manifest.read_text(encoding="utf-8"))["packages"]["venv"]["environment"]
+                if not isinstance(environment, str):
+                    logger.debug(
+                        "terminal-path-isolation: %s 的 venv environment 不是字符串（%r），跳过该条目",
+                        manifest, environment)
+                    continue
+                if not environment:
+                    continue
+                key = _owned_bin_dir(Path(environment), homes)
+            except Exception:
+                logger.debug("terminal-path-isolation: %s 解析不出 venv 路径", manifest, exc_info=True)
+                continue
+            if key and key not in roots:
+                roots.append(key)
+    for home in homes:
+        try:
+            venvs = sorted(home.glob("installs/*/environments/*/venv"))
+        except OSError:
+            logger.debug("terminal-path-isolation: %s 下的 environments 枚举失败", home, exc_info=True)
+            continue
+        for venv in venvs:
+            key = _owned_bin_dir(venv, homes)
+            if key and key not in roots:
+                roots.append(key)
+    _PM_ENV_ROOTS_CACHE = (now, tuple(roots))
+    _PM_ENV_ROOTS_CACHE_HOMES = homes_key
+    return list(roots)
+
+
+def _owned_dir(path: Path, homes: list[Path]) -> str | None:
+    """``path`` 存在且能证明落在 Hermes 自有目录下时返回归一 key，否则 None。"""
+    for home in homes:
+        try:
+            if path.is_dir() and path.resolve().is_relative_to(home.resolve()):
+                return _norm_key(str(path))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _pm_env_site_packages(homes: list[Path]) -> list[str]:
+    """所有 PM 环境代的 venv site-packages（归一 key，缓存 60 秒）。
+
+    上游 ``_strip_hermes_owned_pythonpath`` 只认**当前** runtime venv；环境换代后，
+    已运行进程的 PYTHONPATH 里仍可能留着上一代 site-packages，导致终端 Python 的
+    ``import`` 命中 Hermes 私有包。安装目录下每一代的 venv 都是 Hermes 自有资产，
+    因此一并枚举，交给上游的精确匹配剥离；用户自己的 site-packages 不在 homes 下，
+    不会被误删。
+    """
+    global _PM_ENV_SITE_CACHE, _PM_ENV_SITE_CACHE_HOMES
+    now = time.monotonic()
+    homes_key = _homes_cache_key(homes)
+    cached_at, cached = _PM_ENV_SITE_CACHE
+    if cached_at and _PM_ENV_SITE_CACHE_HOMES == homes_key and now - cached_at < _PM_ENV_ROOTS_TTL_SECONDS:
+        return list(cached)
+    roots: list[str] = []
+    for home in homes:
+        try:
+            venvs = sorted(home.glob("installs/*/environments/*/venv"))
+        except OSError:
+            logger.debug("terminal-path-isolation: %s 下的 environments 枚举失败", home, exc_info=True)
+            continue
+        for venv in venvs:
+            if os.name == "nt":
+                candidates = [venv / "Lib" / "site-packages"]
+            else:
+                try:
+                    candidates = sorted(venv.glob("lib/python*/site-packages"))
+                except OSError:
+                    continue
+            for candidate in candidates:
+                key = _owned_dir(candidate, homes)
+                if key and key not in roots:
+                    roots.append(key)
+    _PM_ENV_SITE_CACHE = (now, tuple(roots))
+    _PM_ENV_SITE_CACHE_HOMES = homes_key
+    return list(roots)
+
+
+def _runtime_bin_roots() -> list[str]:
+    """运行中 Hermes 自带 venv 的脚本目录（Windows ``Scripts`` / POSIX ``bin``）。
+
+    上游 ``pm/environments.activate_dependencies()`` 会把依赖 venv 的 ``Scripts`` 目录
+    **加到进程 PATH**，终端子进程继承它，``python`` 就解析到 Hermes venv 而不是系统
+    conda。这里给出必须剔除的目录，两条来源取并集，且都要求能证明位于
+    ``$HERMES_HOME`` 或 Hermes 源码树之下（用户自己的 conda env 同样有 ``Scripts``
+    目录，靠这条包含关系避免误删）：
+
+    1. 当前解释器自身的 venv（``sys.prefix != sys.base_prefix``，开发态源码运行）；
+    2. PM 清单登记的依赖 venv（生产态：gateway 的解释器不在任何 venv 里，只看
+       ``sys.prefix`` 会一条都认不出来）。
+    """
+    import sys
+
+    homes = _hermes_homes()
+    roots: list[str] = []
+    if sys.prefix != sys.base_prefix:
+        owned = _owned_bin_dir(Path(sys.prefix), homes)
+        if owned:
+            roots.append(owned)
+    for key in _pm_env_bin_roots(homes):
+        if key not in roots:
+            roots.append(key)
+    return roots
 
 
 def _system_bash_dirs(path: str) -> list[str]:
@@ -299,6 +463,54 @@ def _install_fallback(local: Any) -> str | None:
     return _MAKE_ENV_NAME
 
 
+def _install_pythonpath_policy() -> bool:
+    """扩展上游 PYTHONPATH 剥离：所有 PM 环境代的 site-packages 都算 Hermes 自有。
+
+    上游 ``terminal_backends.local_pythonpath._get_hermes_site_packages`` 只返回
+    当前 runtime venv；这里包装它并追加安装目录下所有代的 site-packages。
+    ``_finalize_child_env()`` 会在每个子进程 env 上调用上游剥离函数，因此终端、
+    execute_code、后台/PTY、搜索 worker 都会受益，且无需改 Hermes 源码。
+    """
+    try:
+        from terminal_backends import local_pythonpath
+    except Exception:
+        logger.debug("terminal-path-isolation: terminal_backends.local_pythonpath 不可用，跳过 PYTHONPATH 策略", exc_info=True)
+        return False
+    if getattr(local_pythonpath, _PYTHONPATH_MARKER, None) is not None:
+        return True
+    original = getattr(local_pythonpath, "_get_hermes_site_packages", None)
+    if original is None:
+        logger.warning(
+            "terminal-path-isolation: %s 里找不到 _get_hermes_site_packages（上游已重构？），"
+            "PYTHONPATH 跨代剥离未生效——请更新插件", local_pythonpath.__name__)
+        return False
+
+    def _patched_get_hermes_site_packages(env: dict) -> list[Path]:
+        result = list(original(env))
+        seen = {_norm_key(str(path)) for path in result}
+        for key in _pm_env_site_packages(_hermes_homes()):
+            if key not in seen:
+                seen.add(key)
+                result.append(Path(key))
+        return result
+
+    setattr(local_pythonpath, _PYTHONPATH_MARKER, original)
+    setattr(local_pythonpath, "_get_hermes_site_packages", _patched_get_hermes_site_packages)
+    logger.warning(
+        "terminal-path-isolation: 已接管 %s._get_hermes_site_packages，"
+        "PYTHONPATH 将剔除所有 PM 环境代的 site-packages", local_pythonpath.__name__)
+    return True
+
+
+def _pythonpath_policy_installed() -> bool:
+    """PYTHONPATH 接点是否已装（marker 在即已装，与 ``_install_pythonpath_policy`` 同一判据）。"""
+    try:
+        from terminal_backends import local_pythonpath
+    except Exception:
+        return False
+    return getattr(local_pythonpath, _PYTHONPATH_MARKER, None) is not None
+
+
 def install() -> bool:
     """在环境组装层安装 PATH 策略：优先 ``_user_tools_first``，缺失时退到 ``_make_run_env``。
 
@@ -312,6 +524,11 @@ def install() -> bool:
         return False
 
     if getattr(local, _MARKER_ATTR, None) is not None or getattr(local, _MAKE_ENV_ATTR, None) is not None:
+        # PATH 接点已在，但 PYTHONPATH 接点可能在首次 install 时失败（模块/函数当时
+        # 不可用）——早退前补装缺失的那个接点，否则剥离会永久缺失。已装时
+        # _install_pythonpath_policy 自带 marker 幂等判据，不会叠包装。
+        if not _pythonpath_policy_installed():
+            _install_pythonpath_policy()
         logger.debug("terminal-path-isolation: 已安装，跳过重复安装")
         return True
 
@@ -330,6 +547,7 @@ def install() -> bool:
     logger.warning(
         "terminal-path-isolation: 已接管 %s.%s（store 根 %d 个），终端子进程 PATH 将不含 Hermes 私有工具店目录",
         local.__name__, layer, len(roots))
+    _install_pythonpath_policy()
     return True
 
 
@@ -350,6 +568,18 @@ def uninstall() -> bool:
         except AttributeError:
             pass
         restored = True
+    try:
+        from terminal_backends import local_pythonpath
+        original_site_packages = getattr(local_pythonpath, _PYTHONPATH_MARKER, None)
+        if original_site_packages is not None:
+            setattr(local_pythonpath, "_get_hermes_site_packages", original_site_packages)
+            delattr(local_pythonpath, _PYTHONPATH_MARKER)
+            restored = True
+            logger.warning(
+                "terminal-path-isolation: 已卸载 PYTHONPATH 跨代剥离，%s 恢复上游实现",
+                local_pythonpath.__name__)
+    except Exception:
+        pass
     if restored:
         logger.warning("terminal-path-isolation: 已卸载，%s 恢复上游实现", local.__name__)
     return restored

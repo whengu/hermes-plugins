@@ -21,7 +21,19 @@
 5. register() 走真实插件入口 + on_unload 恢复；
 6. 热路径成本（apply_policy 不得把 _store_path_dirs 的 ~320ms 带回每条命令）；
 7. 会话内自检（pre_llm_call）：三态判定 + 会话级去重 + 异常零输出只 WARNING 一次，
-   以及 plugin.yaml 必须声明实际注册的钩子（内核 plugins validate 会因此判失败）。
+   以及 plugin.yaml 必须声明实际注册的钩子（内核 plugins validate 会因此判失败）；
+8. PM 清单推导（Dec8 handler 新语义）：``_runtime_bin_roots`` = 当前解释器 venv
+   （仅 prefix != base_prefix 且归 Hermes 所有时）∪ PM 枚举（facts.json 登记的当前代，
+   含非 ``environments/`` 布局 + 安装目录下所有代 ``environments/*/venv``）；
+   损坏/缺字段的 facts.json 被跳过；bin roots 与 site-packages 双缓存的 TTL 语义；
+9. PYTHONPATH 包装：``_install_pythonpath_policy`` 对
+   ``terminal_backends.local_pythonpath._get_hermes_site_packages`` 的接管——
+   marker 置/删、结果为「原结果 ∪ 所有代 PM site-packages」且去重、重复安装不叠包装、
+   上游 ``_strip_hermes_owned_pythonpath`` 端到端剥离所有代、缺目标函数时大声失败、
+   以及 install()/uninstall() 对该接点的可逆恢复；
+10. 硬化回归（三处已报隐患）：facts.json ``environment`` 非字符串条目不外抛且
+    被跳过、install() 在首次 PYTHONPATH 接点失败后再次调用能补装（不叠 PATH
+    包装）、PM 双缓存按 homes 键控（home 变化即重扫、同 home 仍守 TTL）。
 """
 
 from __future__ import annotations
@@ -153,11 +165,60 @@ def test_pure_policy(roots: list[str]) -> None:
     check("store 根被剔除", not any(_under_store(p, roots) for p in _path_entries(out4)), out4)
 
 
+def _reset_pm_caches() -> None:
+    """清空 PM bin roots / site-packages 缓存，让确定性用例不吃前面用例的缓存。
+
+    Dec8 handler 起 ``_pm_env_bin_roots`` / ``_pm_env_site_packages`` 各有 60s TTL
+    缓存且缓存不区分 homes：跑在本用例之前的 apply_policy（用真实 HERMES_HOME
+    预热）会把真实 PM roots 留在缓存里。临时目录扮演 HERMES_HOME 时若不重置，
+    判定结果里就会混进真实安装的 venv——这正是旧 3 条失败的污染源。
+    """
+    handler._PM_ENV_ROOTS_CACHE = (0.0, ())
+    handler._PM_ENV_SITE_CACHE = (0.0, ())
+    handler._PM_ENV_ROOTS_CACHE_HOMES = None
+    handler._PM_ENV_SITE_CACHE_HOMES = None
+
+
+def _expire_pm_cache(attr: str) -> None:
+    """把指定 PM 缓存的时间戳回拨过 TTL（不改时钟，确定性地触发过期重扫）。"""
+    cached_at, cached = getattr(handler, attr)
+    setattr(handler, attr, (cached_at - handler._PM_ENV_ROOTS_TTL_SECONDS - 1.0, cached))
+
+
+def _make_pm_venv(prefix: Path) -> tuple[Path, Path]:
+    """在临时目录造一个像样的 venv（脚本目录 + site-packages 都建出来）。"""
+    bin_dir = prefix / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        site_dir = prefix / "Lib" / "site-packages"
+    else:
+        site_dir = prefix / "lib" / "python3.11" / "site-packages"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    return bin_dir, site_dir
+
+
+def _restore_environ(name: str, saved: str | None) -> None:
+    if saved is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = saved
+
+
 def test_runtime_venv_bin(roots: list[str]) -> None:
     print("\n[1b] Hermes 自带 venv 的 Scripts/bin 判定")
 
     # 判定逻辑本身必须与"当前解释器是谁"无关：用临时目录扮演 HERMES_HOME / 用户 venv，
     # 直接驱动 sys.prefix / sys.base_prefix，任何解释器下都能确定性地判对错。
+    #
+    # Dec8 新语义（不要改回旧行为来迁就断言）：
+    # * _runtime_bin_roots = 当前解释器 venv ∪ PM 枚举（facts.json 当前代 +
+    #   environments/*/venv 所有代）。本节的 hermes_venv 摆在 installs/fake/venv，
+    #   既不匹配 environments/*/venv glob、也没有 facts.json，所以 PM 枚举为空，
+    #   每个子用例先 _reset_pm_caches() 隔开真实 HERMES_HOME 预热的缓存。
+    # * 非 venv 解释器（prefix == base_prefix，生产 gateway 由 store python 启动的
+    #   形态）不再天然返回空：PM 枚举照样给出权威的 venv Scripts。本节第三条只在
+    #   「无 PM 环境」的隔离条件下断言空；有 PM 环境时仍返回 roots 的新行为由
+    #   [1c] 专门锁定。
     with tempfile.TemporaryDirectory(prefix="tpi-venv-") as tmp:
         home = Path(tmp) / "hermes-home"
         hermes_venv = home / "installs" / "fake" / "venv"
@@ -172,29 +233,36 @@ def test_runtime_venv_bin(roots: list[str]) -> None:
             os.environ["HERMES_HOME"] = str(home)
             sys.base_prefix = str(Path(tmp) / "base-python")
 
+            _reset_pm_caches()
             sys.prefix = str(hermes_venv)
             detected = handler._runtime_bin_roots()
             expected = handler._norm_key(str(hermes_venv / bin_name))
             check("HERMES_HOME 下的 venv 被识别为运行时 venv", detected == [expected], str(detected))
 
+            _reset_pm_caches()
             sys.prefix = str(user_venv)
+            user_detected = handler._runtime_bin_roots()
             check("用户自己的 venv（不在 HERMES_HOME 下）不被误删",
-                  handler._runtime_bin_roots() == [], str(handler._runtime_bin_roots()))
+                  user_detected == [] and handler._norm_key(str(user_venv / bin_name)) not in user_detected,
+                  str(user_detected))
 
+            _reset_pm_caches()
             sys.prefix = sys.base_prefix
-            check("非 venv 解释器（prefix == base_prefix）返回空",
+            check("非 venv 解释器且无 PM 环境时返回空（prefix == base_prefix）",
                   handler._runtime_bin_roots() == [], str(handler._runtime_bin_roots()))
         finally:
             sys.prefix, sys.base_prefix = saved_prefix, saved_base
-            if saved_home is None:
-                os.environ.pop("HERMES_HOME", None)
-            else:
-                os.environ["HERMES_HOME"] = saved_home
+            _restore_environ("HERMES_HOME", saved_home)
 
     # 真实进程能不能被识别成 Hermes venv，取决于用哪个解释器跑测试（环境事实），
     # 不是插件对错：不适用时明确 SKIP，判定逻辑已由上面的确定性用例覆盖。
+    # 注意新语义下真实进程的 detected 还可以包含 PM roots：非 venv 解释器、或
+    # 外部 venv 解释器都可能有非空结果，这不是误判——要锁的是「自己的 bin 是否
+    # 被正确归属」与「所有结果是否都落在 Hermes 自有目录之下」，不能再断言为空。
+    _reset_pm_caches()
     is_venv = sys.prefix != sys.base_prefix
     prefix_path = Path(sys.prefix)
+    bin_name = "Scripts" if os.name == "nt" else "bin"
     homes = [Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))]
     try:
         import tools.environments.local as local_mod
@@ -203,18 +271,29 @@ def test_runtime_venv_bin(roots: list[str]) -> None:
     except Exception:
         pass
     in_hermes_venv = is_venv and any(_is_relative_to(prefix_path, home) for home in homes)
+    own_bin_key = handler._norm_key(str(prefix_path / bin_name))
+    home_keys = [handler._norm_key(str(home)) for home in homes]
+
+    def _all_under_homes(keys: list[str]) -> bool:
+        return all(any(k == hk or k.startswith(hk + os.sep) for hk in home_keys) for k in keys)
 
     detected = handler._runtime_bin_roots()
     if in_hermes_venv:
-        check("本进程（Hermes venv）识别出自身 Scripts/bin", bool(detected), str(detected))
-        home_key = os.path.normcase(os.path.abspath(
-            os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")))
-        check("识别结果位于 HERMES_HOME 之下", all(d.startswith(home_key) for d in detected), str(detected))
+        check("本进程（Hermes venv）识别出自身 Scripts/bin", own_bin_key in detected, str(detected))
+        check("识别结果全部位于 Hermes 自有目录之下", _all_under_homes(detected), str(detected))
     elif is_venv:
-        check("本进程是外部 venv，不被误判为 Hermes venv", detected == [], str(detected))
+        check("本进程是外部 venv，其自身 Scripts/bin 不被误判为 Hermes 运行时 venv",
+              own_bin_key not in detected, str(detected))
+        if detected:
+            check("外部 venv 进程下 PM roots 仍全部位于 Hermes 自有目录之下",
+                  _all_under_homes(detected), str(detected))
+    elif detected:
+        check("非 venv 解释器下 PM bin roots 全部位于 Hermes 自有目录之下",
+              _all_under_homes(detected), str(detected))
     else:
         skip("真实进程的 Hermes venv 识别",
-             f"当前解释器不是 venv（{sys.executable}），此路径不适用；确定性用例已覆盖判定逻辑")
+             f"当前解释器不是 venv 且无 PM 环境 roots（{sys.executable}），此路径不适用；"
+             "确定性用例已覆盖判定逻辑")
 
     fake_venv_bin = os.path.join(os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes"),
                                  "installs", "fake", "venv", "Scripts")
@@ -233,6 +312,331 @@ def test_runtime_venv_bin(roots: list[str]) -> None:
         setattr(handler, "_runtime_bin_roots", saved)
 
 
+def test_pm_env_and_pythonpath() -> None:
+    print("\n[1c] PM 清单推导（多代 env / facts.json / TTL）+ PYTHONPATH 包装")
+    marker = handler._PYTHONPATH_MARKER
+    lp: Any = None
+    real_pp: Any = None
+    try:
+        lp = importlib.import_module("terminal_backends.local_pythonpath")
+    except Exception:
+        lp = None
+
+    with tempfile.TemporaryDirectory(prefix="tpi-pm-") as tmp:
+        home = Path(tmp) / "hermes-home"
+        gen1_prefix = home / "installs" / "inst1" / "environments" / "gen1" / "venv"
+        gen2_prefix = home / "installs" / "inst1" / "environments" / "gen2" / "venv"
+        gen3_prefix = home / "installs" / "inst1" / "environments" / "gen3" / "venv"
+        facts_only_prefix = home / "installs" / "inst2" / "venv"
+        user_prefix = Path(tmp) / "user-conda" / "envs" / "tools"
+        gen1_bin, gen1_site = _make_pm_venv(gen1_prefix)
+        gen2_bin, gen2_site = _make_pm_venv(gen2_prefix)
+        facts_bin, _facts_site = _make_pm_venv(facts_only_prefix)
+        _user_bin, user_site = _make_pm_venv(user_prefix)
+
+        (home / "installs" / "inst1" / "facts.json").write_text(
+            json.dumps({"packages": {"venv": {"environment": str(gen2_prefix)}}}), encoding="utf-8")
+        (home / "installs" / "inst2" / "facts.json").write_text(
+            json.dumps({"packages": {"venv": {"environment": str(facts_only_prefix)}}}), encoding="utf-8")
+        (home / "installs" / "inst3").mkdir(parents=True, exist_ok=True)
+        (home / "installs" / "inst3" / "facts.json").write_text("{not json", encoding="utf-8")
+        (home / "installs" / "inst4").mkdir(parents=True, exist_ok=True)
+        (home / "installs" / "inst4" / "facts.json").write_text("{}", encoding="utf-8")
+
+        saved_prefix, saved_base = sys.prefix, sys.base_prefix
+        saved_home = os.environ.get("HERMES_HOME")
+        try:
+            os.environ["HERMES_HOME"] = str(home)
+            sys.base_prefix = str(Path(tmp) / "base-python")
+            sys.prefix = sys.base_prefix  # 生产形态：解释器不在任何 venv 里
+
+            _reset_pm_caches()
+            root_keys = set(handler._runtime_bin_roots())
+            facts_key = handler._norm_key(str(facts_bin))
+            gen1_key = handler._norm_key(str(gen1_bin))
+            gen2_key = handler._norm_key(str(gen2_bin))
+            check("PM facts.json 登记的 venv 被识别（非 environments/ 布局也算）",
+                  facts_key in root_keys, str(sorted(root_keys)))
+            check("PM 所有代 environments/*/venv 被识别（当前代 + 换代残留）",
+                  gen1_key in root_keys and gen2_key in root_keys, str(sorted(root_keys)))
+            check("损坏/缺字段 facts.json 被跳过且无多余 roots",
+                  root_keys == {facts_key, gen1_key, gen2_key}, str(sorted(root_keys)))
+            check("用户 venv 不在 PM bin roots 内（不误删）",
+                  handler._norm_key(str(user_prefix / ("Scripts" if os.name == "nt" else "bin"))) not in root_keys,
+                  str(sorted(root_keys)))
+
+            handler._PM_ENV_SITE_CACHE = (0.0, ())
+            site_keys = set(handler._pm_env_site_packages([home]))
+            gen1_site_key = handler._norm_key(str(gen1_site))
+            gen2_site_key = handler._norm_key(str(gen2_site))
+            user_site_key = handler._norm_key(str(user_site))
+            check("PM site-packages 枚举所有代 environments/*/venv（facts-only 布局不在此枚举内）",
+                  site_keys == {gen1_site_key, gen2_site_key}, str(sorted(site_keys)))
+            check("用户 site-packages 不在 PM 枚举内（不会被 PYTHONPATH 剥离误删）",
+                  user_site_key not in site_keys, str(sorted(site_keys)))
+
+            gen3_bin, gen3_site = _make_pm_venv(gen3_prefix)
+            gen3_bin_key = handler._norm_key(str(gen3_bin))
+            gen3_site_key = handler._norm_key(str(gen3_site))
+            check("PM bin roots TTL 内缓存命中（新建的代暂不出现）",
+                  gen3_bin_key not in set(handler._runtime_bin_roots()), str(gen3_bin_key))
+            check("PM site-packages TTL 内缓存命中（新建的代暂不出现）",
+                  gen3_site_key not in set(handler._pm_env_site_packages([home])), str(gen3_site_key))
+            _expire_pm_cache("_PM_ENV_ROOTS_CACHE")
+            _expire_pm_cache("_PM_ENV_SITE_CACHE")
+            check("PM bin roots 缓存过期后重扫（新建的代出现）",
+                  gen3_bin_key in set(handler._runtime_bin_roots()), str(gen3_bin_key))
+            check("PM site-packages 缓存过期后重扫（新建的代出现）",
+                  gen3_site_key in set(handler._pm_env_site_packages([home])), str(gen3_site_key))
+
+            if lp is None:
+                skip("PYTHONPATH 包装 _get_hermes_site_packages",
+                     "terminal_backends.local_pythonpath 不可导入，此接点不适用")
+            else:
+                saved_pp_marker = getattr(lp, marker, None)
+                if saved_pp_marker is not None:
+                    setattr(lp, "_get_hermes_site_packages", saved_pp_marker)
+                    delattr(lp, marker)
+                real_pp = getattr(lp, "_get_hermes_site_packages", None)
+                if real_pp is None:
+                    skip("PYTHONPATH 包装 _get_hermes_site_packages",
+                         "上游没有 _get_hermes_site_packages，此接点不适用")
+                else:
+                    # fake 只返回 gen1（模拟上游 _get_hermes_site_packages 返回当前代）；
+                    # 用户 site-packages 不在返回值里——上游剥离函数只会剥返回值所列条目，
+                    # 所以用户条目该保留。早先把 user_site 放进 fake 返回值又指望它被保留，
+                    # 那是自相矛盾的断言（上游按返回值剥离是对的），已按此语义修正。
+                    fake_returns = [gen1_site]
+
+                    def fake_get(_env: dict) -> list[Path]:
+                        return list(fake_returns)
+
+                    setattr(lp, "_get_hermes_site_packages", fake_get)
+                    if hasattr(lp, marker):
+                        delattr(lp, marker)
+                    _reset_pm_caches()
+                    check("PYTHONPATH 策略安装成功并置 marker",
+                          handler._install_pythonpath_policy() is True
+                          and getattr(lp, marker, None) is fake_get, str(getattr(lp, marker, None)))
+                    patched_obj = lp._get_hermes_site_packages
+                    check("目标函数已被包装替换", patched_obj is not fake_get, str(patched_obj))
+                    wrapped_keys = [handler._norm_key(str(p)) for p in patched_obj({})]
+                    expected_site_keys = {gen1_site_key, gen2_site_key, gen3_site_key}
+                    check("包装结果 = 原结果 ∪ 所有代 PM site-packages 且去重",
+                          set(wrapped_keys) == expected_site_keys
+                          and len(wrapped_keys) == len(set(wrapped_keys)),
+                          str(wrapped_keys))
+                    check("包装保留上游原结果条目（gen1 恰出现一次、不重复追加）",
+                          wrapped_keys.count(gen1_site_key) == 1 and user_site_key not in wrapped_keys,
+                          str(wrapped_keys))
+                    check("重复安装 PYTHONPATH 策略不叠包装",
+                          handler._install_pythonpath_policy() is True
+                          and lp._get_hermes_site_packages is patched_obj
+                          and getattr(lp, marker, None) is fake_get, str(lp._get_hermes_site_packages))
+                    if hasattr(lp, "_strip_hermes_owned_pythonpath"):
+                        env: dict[str, str] = {"PYTHONPATH": os.pathsep.join(
+                            [str(gen1_site), str(user_site), str(gen2_site), str(gen3_site), str(user_prefix)])}
+                        lp._strip_hermes_owned_pythonpath(env)
+                        check("上游 _strip_hermes_owned_pythonpath 经包装剥掉所有代、保留用户条目",
+                              env.get("PYTHONPATH") == os.pathsep.join([str(user_site), str(user_prefix)]),
+                              str(env))
+                    else:
+                        skip("上游 _strip_hermes_owned_pythonpath 端到端剥离", "当前上游无此函数")
+                    check("uninstall() 恢复原 _get_hermes_site_packages 对象",
+                          handler.uninstall() is True and lp._get_hermes_site_packages is fake_get,
+                          str(lp._get_hermes_site_packages))
+                    check("卸载后 PYTHONPATH marker 已删除", not hasattr(lp, marker), marker)
+                    delattr(lp, "_get_hermes_site_packages")
+                    check("上游缺 _get_hermes_site_packages 时安装返回 False（不假装生效）",
+                          handler._install_pythonpath_policy() is False and not hasattr(lp, marker),
+                          marker)
+        finally:
+            sys.prefix, sys.base_prefix = saved_prefix, saved_base
+            _restore_environ("HERMES_HOME", saved_home)
+            _reset_pm_caches()
+            if lp is not None and real_pp is not None:
+                setattr(lp, "_get_hermes_site_packages", real_pp)
+                if hasattr(lp, marker):
+                    delattr(lp, marker)
+
+
+def test_facts_non_string_environment() -> None:
+    print("\n[1d] 硬化：facts.json environment 非字符串不外抛")
+    with tempfile.TemporaryDirectory(prefix="tpi-facts-") as tmp:
+        home = Path(tmp) / "hermes-home"
+        good_prefix = home / "installs" / "zzz-good" / "environments" / "gen1" / "venv"
+        facts_only_prefix = home / "installs" / "ggg-facts-only" / "venv"
+        good_bin, _good_site = _make_pm_venv(good_prefix)
+        facts_bin, _facts_site = _make_pm_venv(facts_only_prefix)
+        bad_values: dict[str, Any] = {
+            "aaa-int": 123,
+            "bbb-list": [str(good_prefix)],
+            "ccc-dict": {"path": str(good_prefix)},
+            "ddd-bool": True,
+        }
+        for name, value in bad_values.items():
+            entry = home / "installs" / name
+            entry.mkdir(parents=True)
+            (entry / "facts.json").write_text(
+                json.dumps({"packages": {"venv": {"environment": value}}}), encoding="utf-8")
+        (home / "installs" / "ggg-facts-only" / "facts.json").write_text(
+            json.dumps({"packages": {"venv": {"environment": str(facts_only_prefix)}}}), encoding="utf-8")
+
+        saved_home = os.environ.get("HERMES_HOME")
+        capture = _LogCapture()
+        old_level, old_propagate = handler.logger.level, handler.logger.propagate
+        handler.logger.addHandler(capture)
+        handler.logger.setLevel(logging.DEBUG)
+        handler.logger.propagate = False
+        roots: list[str] | None = None
+        exc: Exception | None = None
+        out: str | None = None
+        exc2: Exception | None = None
+        try:
+            os.environ["HERMES_HOME"] = str(home)
+            _reset_pm_caches()
+            try:
+                roots = handler._pm_env_bin_roots([home])
+            except Exception as err:  # 旧实现在此抛 TypeError 并静默回退上游
+                exc = err
+            check("environment 非字符串时不外抛（坏条目跳过）", exc is None, repr(exc))
+            expected = {handler._norm_key(str(good_bin)), handler._norm_key(str(facts_bin))}
+            check("坏条目跳过后好条目仍被识别（facts 当前代 + 所有代）",
+                  roots is not None and set(roots) == expected, str(roots))
+            try:
+                out = handler.apply_policy(os.pathsep.join([str(good_bin), r"C:\Windows\System32"]))
+            except Exception as err:
+                exc2 = err
+            kept = {handler._norm_key(p) for p in _path_entries(out or "")}
+            check("含坏 facts 时 apply_policy 不外抛且仍剥离 Hermes venv",
+                  exc2 is None and handler._norm_key(str(good_bin)) not in kept,
+                  f"{exc2!r} out={out}")
+        finally:
+            handler.logger.removeHandler(capture)
+            handler.logger.setLevel(old_level)
+            handler.logger.propagate = old_propagate
+            _restore_environ("HERMES_HOME", saved_home)
+            _reset_pm_caches()
+        check("非字符串条目被 DEBUG 记录（含清单名）",
+              any("不是字符串" in r.getMessage() and "aaa-int" in r.getMessage()
+                  for r in capture.records),
+              str([r.getMessage() for r in capture.records]))
+
+
+def test_pm_cache_keyed_by_homes() -> None:
+    print("\n[1e] 硬化：PM 缓存按 homes 键控（home 变化即重扫）")
+    with tempfile.TemporaryDirectory(prefix="tpi-cache-") as tmp:
+        home_a = Path(tmp) / "home-a"
+        home_b = Path(tmp) / "home-b"
+        a_bin, a_site = _make_pm_venv(home_a / "installs" / "inst" / "environments" / "gen1" / "venv")
+        b_bin, b_site = _make_pm_venv(home_b / "installs" / "inst" / "environments" / "gen1" / "venv")
+        a_key = handler._norm_key(str(a_bin))
+        b_key = handler._norm_key(str(b_bin))
+        a_site_key = handler._norm_key(str(a_site))
+        b_site_key = handler._norm_key(str(b_site))
+
+        saved_prefix, saved_base = sys.prefix, sys.base_prefix
+        saved_home = os.environ.get("HERMES_HOME")
+        try:
+            # ── bin roots：homes 变化重扫、同 homes 仍守 TTL ──
+            os.environ["HERMES_HOME"] = str(home_a)
+            _reset_pm_caches()
+            roots_a = set(handler._pm_env_bin_roots([home_a]))
+            check("bin roots 首次扫描识别 home A", a_key in roots_a, str(sorted(roots_a)))
+            os.environ["HERMES_HOME"] = str(home_b)
+            roots_b = set(handler._pm_env_bin_roots([home_b]))
+            check("home 变化即重扫 bin roots（不沿用旧 home 缓存）",
+                  b_key in roots_b and a_key not in roots_b, str(sorted(roots_b)))
+            gen4_bin, _gen4_site = _make_pm_venv(
+                home_b / "installs" / "inst" / "environments" / "gen4" / "venv")
+            gen4_key = handler._norm_key(str(gen4_bin))
+            check("同 homes 下 bin roots 仍守 TTL（新建的代暂不出现）",
+                  gen4_key not in set(handler._pm_env_bin_roots([home_b])), gen4_key)
+            _expire_pm_cache("_PM_ENV_ROOTS_CACHE")
+            check("bin roots 过期后重扫（新建的代出现）",
+                  gen4_key in set(handler._pm_env_bin_roots([home_b])), gen4_key)
+
+            # ── site-packages：同一键控规则 ──
+            _reset_pm_caches()
+            sites_a = set(handler._pm_env_site_packages([home_a]))
+            check("site-packages 首次扫描识别 home A", a_site_key in sites_a, str(sorted(sites_a)))
+            os.environ["HERMES_HOME"] = str(home_b)
+            sites_b = set(handler._pm_env_site_packages([home_b]))
+            check("home 变化即重扫 site-packages（不沿用旧 home 缓存）",
+                  b_site_key in sites_b and a_site_key not in sites_b, str(sorted(sites_b)))
+            gen5_bin, gen5_site = _make_pm_venv(
+                home_b / "installs" / "inst" / "environments" / "gen5" / "venv")
+            gen5_site_key = handler._norm_key(str(gen5_site))
+            check("同 homes 下 site-packages 仍守 TTL（新建的代暂不出现）",
+                  gen5_site_key not in set(handler._pm_env_site_packages([home_b])), gen5_site_key)
+            _expire_pm_cache("_PM_ENV_SITE_CACHE")
+            check("site-packages 过期后重扫（新建的代出现）",
+                  gen5_site_key in set(handler._pm_env_site_packages([home_b])), gen5_site_key)
+
+            # ── 生产路径：HERMES_HOME 变化经 _runtime_bin_roots ──
+            _reset_pm_caches()
+            sys.base_prefix = str(Path(tmp) / "base-python")
+            sys.prefix = sys.base_prefix
+            os.environ["HERMES_HOME"] = str(home_a)
+            runtime_a = set(handler._runtime_bin_roots())
+            check("_runtime_bin_roots 识别旧 HERMES_HOME", a_key in runtime_a, str(sorted(runtime_a)))
+            os.environ["HERMES_HOME"] = str(home_b)
+            runtime_b = set(handler._runtime_bin_roots())
+            check("HERMES_HOME 变化时 _runtime_bin_roots 重扫（不沿用旧 home）",
+                  b_key in runtime_b and a_key not in runtime_b, str(sorted(runtime_b)))
+        finally:
+            sys.prefix, sys.base_prefix = saved_prefix, saved_base
+            _restore_environ("HERMES_HOME", saved_home)
+            _reset_pm_caches()
+
+
+def test_install_retries_pythonpath_policy() -> None:
+    print("\n[1f] 硬化：install 在首次 PYTHONPATH 接点失败后补装")
+    marker = handler._PYTHONPATH_MARKER
+    try:
+        lp = importlib.import_module("terminal_backends.local_pythonpath")
+    except Exception:
+        skip("install 补装 PYTHONPATH 接点", "terminal_backends.local_pythonpath 不可导入")
+        return
+    local = importlib.import_module("tools.environments.local")
+    handler.uninstall()
+    saved_func = getattr(lp, "_get_hermes_site_packages", None)
+    if saved_func is None:
+        skip("install 补装 PYTHONPATH 接点", "上游没有 _get_hermes_site_packages，此接点不适用")
+        return
+    try:
+        if hasattr(lp, marker):
+            delattr(lp, marker)
+        delattr(lp, "_get_hermes_site_packages")
+        check("首次 install 在 PYTHONPATH 函数缺失时 PATH 仍接管成功",
+              handler.install() is True)
+        check("首次失败后 PYTHONPATH marker 缺失（补装前置条件）",
+              getattr(lp, marker, None) is None, marker)
+        layer = handler.status()["layer"]
+        path_wrapper_first = getattr(local, layer) if layer else None
+
+        setattr(lp, "_get_hermes_site_packages", saved_func)
+        check("二次 install 返回 True", handler.install() is True)
+        check("二次 install 补装 PYTHONPATH 接点（marker 保存原函数）",
+              getattr(lp, marker, None) is saved_func, str(getattr(lp, marker, None)))
+        check("补装后 PYTHONPATH 函数已被包装替换",
+              lp._get_hermes_site_packages is not saved_func, str(lp._get_hermes_site_packages))
+        check("补装不叠 PATH 包装（同一 wrapper 对象）",
+              layer is not None and getattr(local, layer) is path_wrapper_first, str(layer))
+        pp_wrapper = lp._get_hermes_site_packages
+        check("三次 install 幂等（PATH/PP 均不叠包装）",
+              handler.install() is True
+              and layer is not None
+              and getattr(local, layer) is path_wrapper_first
+              and lp._get_hermes_site_packages is pp_wrapper,
+              str(layer))
+    finally:
+        handler.uninstall()
+        setattr(lp, "_get_hermes_site_packages", saved_func)
+        if hasattr(lp, marker):
+            delattr(lp, marker)
+
+
 def test_install_uninstall(roots: list[str]) -> Any:
     print("\n[2] install / uninstall 对 tools.environments.local 的影响")
     local = importlib.import_module("tools.environments.local")
@@ -244,11 +648,33 @@ def test_install_uninstall(roots: list[str]) -> Any:
     original = local._user_tools_first
     handler.uninstall()
     check("初始状态未安装", handler.status()["installed"] is False)
+    # PYTHONPATH 接点同样要可逆：install 置 marker 并替换，uninstall 恢复原对象并删 marker。
+    lp_mod: Any = None
+    original_pp: Any = None
+    try:
+        lp_mod = importlib.import_module("terminal_backends.local_pythonpath")
+        original_pp = lp_mod._get_hermes_site_packages
+    except Exception:
+        lp_mod = None
     check("install() 返回 True", handler.install() is True)
     check("目标函数已被替换", local._user_tools_first is not original)
     check("status 报告已安装", handler.status()["installed"] is True)
+    if lp_mod is None:
+        skip("install 同时接管 _get_hermes_site_packages", "terminal_backends.local_pythonpath 不可导入")
+    else:
+        check("install 同时接管 _get_hermes_site_packages（marker 保存原函数）",
+              getattr(lp_mod, handler._PYTHONPATH_MARKER, None) is original_pp
+              and lp_mod._get_hermes_site_packages is not original_pp,
+              str(getattr(lp_mod, handler._PYTHONPATH_MARKER, None)))
     check("重复 install 不叠包装", handler.install() is True and local._user_tools_first is not original)
     check("uninstall() 恢复原函数对象", handler.uninstall() is True and local._user_tools_first is original)
+    if lp_mod is None:
+        skip("uninstall 恢复 _get_hermes_site_packages", "terminal_backends.local_pythonpath 不可导入")
+    else:
+        check("uninstall 同时恢复 _get_hermes_site_packages 原对象并删 marker",
+              lp_mod._get_hermes_site_packages is original_pp
+              and not hasattr(lp_mod, handler._PYTHONPATH_MARKER),
+              str(lp_mod._get_hermes_site_packages))
     check("二次 uninstall 返回 False", handler.uninstall() is False)
     return local
 
@@ -345,7 +771,7 @@ def test_register(roots: list[str]) -> None:
         setattr(local, "_make_run_env", _fake_make_run_env)
         check("主接点缺失时 install() 退到备接点", handler.install() is True)
         check("status 报告备接点", handler.status()["layer"] == "_make_run_env")
-        run_env = local._make_run_env({"PATH": synthetic})
+        run_env = getattr(local, "_make_run_env")({"PATH": synthetic})
         path = next((v for k, v in run_env.items() if k.upper() == "PATH"), "")
         leaked = [p for p in _path_entries(path) if _under_store(p, roots)]
         check("备接点产出的 PATH 也不含 store 条目", not leaked, str(leaked))
@@ -605,6 +1031,10 @@ def main() -> int:
 
     test_pure_policy(roots)
     test_runtime_venv_bin(roots)
+    test_pm_env_and_pythonpath()
+    test_facts_non_string_environment()
+    test_pm_cache_keyed_by_homes()
+    test_install_retries_pythonpath_policy()
     local = test_install_uninstall(roots)
     run_env = test_make_run_env(local, roots)
     test_real_bash(run_env, roots)

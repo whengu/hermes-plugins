@@ -80,7 +80,13 @@ def _http_timeout() -> httpx.Timeout:
 
 
 def _interrupted() -> bool:
-    from tools.interrupt import is_interrupted
+    try:
+        from tools.context import is_interrupted
+    except ImportError:
+        # 中断能力的新位置是 tools.context；若运行环境连该模块也不可见，
+        # 降级为“未中断”，让 search() 继续走 SEARCHAPI_URL 可用性检查，
+        # 并按真实请求结果返回 success（不外抛异常、也不伪造成功）。
+        return False
 
     return is_interrupted()
 

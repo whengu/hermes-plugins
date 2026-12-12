@@ -7,6 +7,7 @@ import re
 
 from .paths import (
     _CONFIG_APPROVE_TEMPLATE,
+    _RULES_HERMES_MD_NORM,
     _SEP,
     _WIDEBLOCK_APPROVE_TEMPLATE,
     _approve_result,
@@ -41,11 +42,13 @@ from .patterns import (
     _PATH_TOKEN_RE,
     _PATH_WRITE_RE,
     _PS_GLUED_NAMED_RES,
+    _PS_TAIL_ANCHOR_RES,
     _SHUTIL_COPY_RE,
     _STR_LIT_RE,
     _SUBPROC_CALL_RE,
     _SUBPROC_FUNCS,
     _SUBPROC_IMPORTED_RE,
+    _TARGET_DIR_EQ_RE,
     _TOOL_CALL_PATH_RE,
 )
 from .shellsyntax import (
@@ -121,7 +124,19 @@ def _config_write_disposition(tool_name, cmd_word, raw, norm, wide_landing=False
     语义（等同 cp）走 approve；绝对形 mv 收集/判定维持既有（改名红线零触碰）。
     R17（纯文案分流，行为零变化）：wide_landing=落位为目录/宽拦收集形（is_dir_target
     信号，判定链既有值）→ 审批消息用落位模板；清单内配置文件维持配置模板。
+    规则源例外（用户需求）：norm 精确等于规则源（_RULES_HERMES_MD_NORM）时一切
+    写形态（echo >/tee/sed -i 等非复制类在内）统一 approve，不走下方 block——
+    授权修订必须能经审批放行；cp/mv 落点原本即 approve，本例外仅把非复制类
+    写形态对齐到同一处置，模板沿用配置审批模板、rule_key 沿用 config 体系。
     """
+    if norm == _RULES_HERMES_MD_NORM \
+            or norm + _SEP + ".hermes.md" == _RULES_HERMES_MD_NORM:
+        # 后者=规则源目录落位形（norm 为 rules 目录）：前端已门控候选精确等于
+        # 规则源才进本分流；此处沿用配置模板（宽拦落位模板的「.hermes 内」表述
+        # 对 rules 目录不适用），rule_key 仍以落位目标 norm 为粒度（既有 WG2 口径）。
+        logger.warning("write-guard: 拦截 %s — 写入规则源 %s（转人工审批）",
+                       tool_name, norm)
+        return _approve_result(tool_name, raw, norm)
     if cmd_word in _COPY_CMDS + _MOVE_CMDS:
         logger.warning("write-guard: 拦截 %s — 写受保护配置 %s（复制/移动目标，转人工审批）",
                        tool_name, norm)
@@ -188,8 +203,8 @@ def _judge_terminal_segment(seg: str, cwd: str, tool_name: str, depth=0):
             norm_raw = eq_m.group(1)
         elif _raw_ou.lower().startswith("of="):
             norm_raw = _raw_ou[3:]
-        elif _raw_ou.lower().startswith("--target-directory="):
-            norm_raw = _raw_ou.split("=", 1)[1]   # C3：cp --target-directory=<dir> 粘连
+        elif (_tgt_eq_m := _TARGET_DIR_EQ_RE.match(_raw_ou)):
+            norm_raw = _tgt_eq_m.group(1)   # C3：cp --target-directory=<dir> 粘连（含 HIGH-1 缩写形）
         elif _raw_ou.startswith("=") and _COPY_T_QUOTED_RE.search(seg[:m.start()]):
             # F-7-2（round8 灰区判=两行可修则做）：引号选项词后紧跟 = 粘连形
             # cp "--target-directory"=<dir>——本 token 值即 = 后路径（选项词在
@@ -253,9 +268,54 @@ def _judge_terminal_segment(seg: str, cwd: str, tool_name: str, depth=0):
             # H-2 同族补点：move 末位目标为 home 内"目录形"（`mv config.yaml
             # <home>/profiles/developer`）时，落位文件是 `<目标>/<源 basename>`；
             # 该候选受保护才收集（普通改名候选非配置 → 不收集，OOS-09 改名放行）。
+            # TC-RULES 复核补强：多源末位形须枚举**全部**源（任一落位受保护即写，
+            # 非仅最近源）；候选 basename 按 norm 口径小写化后再比（Windows 大小写
+            # 不敏感，与 _normalize_path 输出口径一致）。
             _cand = _move_landing_candidate(seg, m, norm)
-            if _cand is not None and _is_protected_config(_cand):
+            _cands_last = _move_t_landing_candidates(
+                _ptoks_all, m, norm, _command_word(seg), set())
+            if (_cand is not None and _is_protected_config(_cand.lower())) \
+                    or any(_is_protected_config(c.lower()) for c in _cands_last):
                 is_dir_target = True
+        if not is_dir_target and _command_word(seg) in _COPY_CMDS:
+            # 规则源目录落位（cp 末位形）：`cp x/.hermes.md <rules 目录>` 的落盘
+            # 文件即规则源（候选精确相等才收集；同目录落其它 basename 不收集，
+            # 不宽保 rules/ 目录）。mv 末位形已由上方候选支覆盖（候选受保护）。
+            # 多源须枚举全部源、basename 小写化后比对（同上方 TC-RULES 复核补强）。
+            _cand = _move_landing_candidate(seg, m, norm)
+            _ctoks_last = list(_PATH_TOKEN_RE.finditer(seg))
+            _ccands_last = _move_t_landing_candidates(
+                _ctoks_last, m, norm, _command_word(seg), set())
+            if (_cand is not None and _cand.lower() == _RULES_HERMES_MD_NORM) \
+                    or any(c.lower() == _RULES_HERMES_MD_NORM for c in _ccands_last):
+                is_dir_target = True
+        if not is_dir_target and _command_word(seg) in ("cp", "install") \
+                and norm == _RULES_HERMES_MD_NORM.rsplit(_SEP, 1)[0]:
+            # 规则源目录落位（cp/install -t 形）：-t 绑定目标为规则目录且任一源
+            # 落位候选精确等于规则源才收集（生效目标=最后一个 -t；判写仍由矩阵
+            # -t 支决定）。仅当 norm 为规则目录时才扫 token，他路径零扰动。
+            _ctoks = list(_PATH_TOKEN_RE.finditer(seg))
+            _cstarts = _move_t_target_starts(_ctoks)
+            if _cstarts and m.start() == max(_cstarts):
+                _ccands = _move_t_landing_candidates(
+                    _ctoks, m, norm, _command_word(seg), _cstarts)
+                if any(c.lower() == _RULES_HERMES_MD_NORM for c in _ccands):
+                    is_dir_target = True
+        _pscmd = _command_word(seg)
+        if not is_dir_target and _pscmd in ("move-item", "rename-item"):
+            # HIGH-3：PS 命名目标为目录时的落位收集（`-Destination <rules目录>`
+            # 在源位之前时，末位候选支不可达）。仅本 token 正处本 cmd 目标标志
+            # 绑定位（尾锚分列形/冒号粘连形）才枚举源落位候选，任一候选受保护
+            # （含精确等于规则源）才收集；判写仍由矩阵 move 支命名句决定。
+            _anch_ps = _PS_TAIL_ANCHOR_RES.get(_pscmd)
+            _gl_ps = _PS_GLUED_NAMED_RES.get(_pscmd)
+            if (_anch_ps is not None and _anch_ps.search(seg[:m.start()].rstrip())) \
+                    or (_gl_ps is not None and _gl_ps.match(raw)):
+                _ccands_ps = _move_t_landing_candidates(
+                    list(_PATH_TOKEN_RE.finditer(seg)), m, norm, _pscmd, set())
+                if any(c.lower() == _RULES_HERMES_MD_NORM
+                       or _is_protected_config(c.lower()) for c in _ccands_ps):
+                    is_dir_target = True
         if not is_dir_target and _move_t_last is not None and m.start() == _move_t_last:
             # WG-NEW-2：`mv -t <内层目录> src…` 的 -t 目标目录**非末位**时，上面的
             # 末位落位候选链不可达，而 C4 收集门只认 cp/install → 内层目录目标整条
@@ -265,7 +325,7 @@ def _judge_terminal_segment(seg: str, cwd: str, tool_name: str, depth=0):
             # 只对生效目标（最后一个 -t）触发：每段至多一次全量扫描，O(n) 不退化。
             _cands = _move_t_landing_candidates(
                 _ptoks_all, m, norm, _command_word(seg), _move_t_starts)
-            if any(_is_protected_config(c) for c in _cands):
+            if any(_is_protected_config(c.lower()) for c in _cands):
                 is_dir_target = True
         _prot_hit = _is_protected_config(norm)
         if _prot_hit or _v == _hermes_home() or is_dir_target:
@@ -384,7 +444,25 @@ def _judge_execute_code(code, tool_name, base=None, depth=0):
         if _OPEN_WAX_RE.search(m.group(4)):
             record(m.start(), m.group(2), _normalize_path(m.group(2), base=base), "path_open")
     for m in _SHUTIL_COPY_RE.finditer(code):           # 目标参数为写方向；源为读
-        record(m.start(), m.group(4), _normalize_path(m.group(4), base=base), "copy")
+        record(m.start(), m.group(5), _normalize_path(m.group(5), base=base), "copy")
+        # HIGH-2：copy/copy2 目标为目录时真实落盘=<目标目录>/<源 basename>，
+        # 与 terminal cp 末位落位同候选口径（basename 小写归一后比对；候选为
+        # 受保护配置或精确等于规则源才记命中，norm=落位候选文件、kind=copy
+        # 走下方 approve 分流）。copyfile 目标为目录真实抛错、无落位，不展开
+        # （其精确文件目标已由上方 record 覆盖）；shutil.move/os.rename 是
+        # 已登记 L4 放行边界，本正则不含、不顺手改。本正则只捕获单字符串源参
+        # ——shutil.copy 的 list 入参真实抛 TypeError，多源枚举无适用面，故
+        # 无 list 结构枚举；terminal python -c 内嵌同形经段首 execute_code
+        # 扫描在本循环同口径命中。
+        if m.group("func") != "copyfile":
+            _dst_norm = _normalize_path(m.group(5), base=base)
+            _src_norm = _normalize_path(m.group(3), base=base)
+            if _dst_norm is not None and _src_norm is not None:
+                _src_base = _src_norm.rsplit(_SEP, 1)[-1].lower()
+                if _src_base:
+                    _cand = _dst_norm + _SEP + _src_base
+                    if _cand == _RULES_HERMES_MD_NORM or _is_protected_config(_cand):
+                        hits.append((m.start(), m.group(5), _cand, "copy"))
     for m in _OS_OPEN_RE.finditer(code):
         # _OS_OPEN_RE 的匹配止于路径右引号，故写标志需自行配对括号提取
         # （DR-10 / 3.2.3「底层打开写标志」形态）；定位失败即跳过该命中。
@@ -401,6 +479,6 @@ def _judge_execute_code(code, tool_name, base=None, depth=0):
         return None
     hits.sort(key=lambda t: t[0])                      # 代码顺序第一个命中
     _, raw, norm, kind = hits[0]
-    if kind == "copy":                                 # shutil.copy 目标 = cp 等效 → approve
+    if kind == "copy" or norm == _RULES_HERMES_MD_NORM:  # shutil.copy 目标 = cp 等效 → approve（目录落位时 norm=落位候选，HIGH-2）；规则源一切写形态同口径 approve（见 _config_write_disposition 例外）
         return _approve_result(tool_name, raw, norm)
     return _config_block_result(tool_name, raw, norm)   # 其余写配置形态 → block

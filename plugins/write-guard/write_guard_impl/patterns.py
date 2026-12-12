@@ -68,12 +68,25 @@ _SED_PERL_RE = re.compile(r"\b(?:sed|perl)\b", re.IGNORECASE)   # F-5：SED/PERL
 # round11 fix-011 F-10-1 补建 _PS_NAMED_* 双正则，见 _terminal_position_is_write）。
 _PS_WRITE_RE = re.compile(r"\b(?:Set-Content|Add-Content|Out-File)\b", re.IGNORECASE)
 # cp/install -t <dir> 目标标志（F-A7）：-t 后紧跟受保护目录
+# HIGH-1：GNU getopt_long 唯一前缀缩写——cp/mv/install 三命令各自的长选项表里
+# 以 t 开头的仅 `--target-directory` 一个（`--no-target-directory` 以 n 开头；
+# 三命令 --help 列表实测核对），故其任一非空前缀（--t/--ta/--tar/--target/
+# --target-director…含全形）都是无歧义缩写、无歧义前缀可言；不再是前缀的写法
+# （--tarp/--test/--target-foo/--target-directoryy）不匹配本片段，按未知选项的
+# 不确定形态放行（Q-03 既有策略）。片段只列前缀交替（长→短），值终止符由各
+# 使用点决定（分列=空白/行尾、粘连==）。
+_TARGET_DIRECTORY_NAME = "target-directory"
+_TARGET_DIR_ABBR_FRAG = r"--(?:" + "|".join(
+    re.escape(_TARGET_DIRECTORY_NAME[:_i])
+    for _i in range(len(_TARGET_DIRECTORY_NAME), 0, -1)) + r")"
+# 粘连形 `--target-directory=<dir>`（含缩写形）的整 token 提取：group(1)=值段。
+_TARGET_DIR_EQ_RE = re.compile(r"^" + _TARGET_DIR_ABBR_FRAG + r"=(.*)$", re.IGNORECASE)
 _COPY_T_RE = re.compile(          # C3（round5 sa-0）：补长形 --target-directory
     r"(?:\s|^)-[a-zA-Z]*t(?![a-zA-Z])(?:\s|$)"   # 独立短形/词尾；短形簇 -rt/-at
-    r"|(?:\s|^)--target-directory(?:\s|=|$)")   # 大写 -T 语义不同（GNU），不扩
+    r"|(?:\s|^)" + _TARGET_DIR_ABBR_FRAG + r"(?:\s|=|$)")   # 大写 -T 语义不同（GNU），不扩
 # R18（F-17-S1）：_COPY_T_RE 的**紧邻前 token 尾锚**形——仅供「-t 绑定本 token」
 # 判定（1f 分列支 + 矩阵 -t 支）；「段内出现过 -t」的宽 search 保留给引号选项形。
-_COPY_T_TAIL_RE = re.compile(r"(?:\s|^)-[a-zA-Z]*t(?![a-zA-Z])$|(?:\s|^)--target-directory$")
+_COPY_T_TAIL_RE = re.compile(r"(?:\s|^)-[a-zA-Z]*t(?![a-zA-Z])$|(?:\s|^)" + _TARGET_DIR_ABBR_FRAG + r"$")
 # F-10-1（round11）：PS 复制族命名目标标志（比照 _COPY_T_RE 前置判据同款）。
 # _PS_NAMED_ANY_RE=段内出现过该族标志（末位启发否决依据，`-Destination 非保护 CFG`
 # 源位不再误弹）；五词表不动（规格 A4：named 前置条件保持全局在场检测）。
@@ -84,6 +97,14 @@ _COPY_T_TAIL_RE = re.compile(r"(?:\s|^)-[a-zA-Z]*t(?![a-zA-Z])$|(?:\s|^)--target
 _PS_NAMED_ANY_RE = re.compile(
     r"-(?:Destination|FilePath|Path|Container|LiteralPath)\b", re.IGNORECASE)
 _PS_TARGET_FLAGS = {"copy-item": r"Destination",
+                    # HIGH-3：PS move 族与 copy-item 对称——Move-Item 目标参
+                    # 同为 -Destination；Rename-Item 无 -Destination，其目标参
+                    # 是 -NewName（PS 参数集仅 Path/LiteralPath+NewName），按
+                    # 本 cmd 目标词分表纳入（禁全局并集纪律不变）。move 支的
+                    # named 判定直接用本表三正则（不经五词表 ANY 门——ANY 表
+                    # 无 NewName，加词会扰动 copy 支既有门控面）。
+                    "move-item": r"Destination",
+                    "rename-item": r"NewName",
                     "tee-object": r"FilePath|LiteralPath"}
 # 尾锚=本 token 紧随本 cmd 目标标志即其绑定值；bind 形=段内该标志已绑定值（含
 # 冒号/=形，等号形 pwsh 活证拒绝→仅作"已绑另一值"否决信号，不当绑定命中）。
@@ -109,7 +130,7 @@ _GLUED_T_RE = re.compile(r"^-[a-zA-Z]*t=?(\S+)$")
 # S-1（round9 fix-009）：-o<file>/-O<file> 粘连提取（=形已有 _OUTPUT_FLAG_EQ_RE；--output 长形双 dash 开头不匹配本形）
 # F-9-3（round10）：字符类 ^- → ^[-/]，收 cmd 原生 sort /O<file> 粘连方言
 _GLUED_O_RE = re.compile(r"^[-/][a-zA-Z]*[oO](?!=)(\S+)$")
-_COPY_T_QUOTED_RE = re.compile(r"[\x27\x22](?:-t|--target-directory)[\x27\x22]")
+_COPY_T_QUOTED_RE = re.compile(r"[\x27\x22](?:-t|" + _TARGET_DIR_ABBR_FRAG + r")[\x27\x22]")
 _INPLACE_I_RE = re.compile(r"(?:\s|^)-p?i(?![\w-])")   # -i / -pi / -i.bak / -pi.bak
 _INPLACE_LONG_RE = re.compile(r"--in-place(?![\w-])")    # --in-place / --in-place=.bak
 _OPEN_WAX_RE = re.compile(r"[wax]")
@@ -127,8 +148,10 @@ _PATH_OPEN_RE = re.compile(           # Path(路径).open(模式)
     r"\bPath\s*\(\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\1\s*\)\s*\.\s*open\s*\(\s*"
     r"(?:[rbfuRBFU]{0,2})(['\"])([^'\"]*)\3\s*\)", re.DOTALL)
 _SHUTIL_COPY_RE = re.compile(         # shutil.copy/copyfile/copy2(源, 目标)
-    r"\bshutil\.(?:copy|copyfile|copy2)\s*\(\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\1"
-    r"\s*,\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\3\s*\)", re.DOTALL)
+    # HIGH-2：func 命名组供调用方分流——copy/copy2 的目录目标有落位语义，
+    # copyfile 目标为目录时真实抛错（无落位），只认其精确文件目标。
+    r"\bshutil\.(?P<func>copy|copyfile|copy2)\s*\(\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\2"
+    r"\s*,\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\4\s*\)", re.DOTALL)
 _OS_OPEN_RE = re.compile(             # os.open(路径, 标志)
     r"\bos\.open\s*\(\s*(?:[rbfuRBFU]{0,2})(['\"])(.*?)\1\s*", re.DOTALL)
 _TOOL_CALL_PATH_RE = re.compile(      # 代码内工具调用（N-5 三形态）：
@@ -193,7 +216,14 @@ _COPY_CMDS = ("cp", "copy", "install", "rsync",
               "copy-item", "tee-object")   # F-9-1（round10）：PS 复制族 cmdlet 并入同款判定
 # H-2：`move`（cmd.exe 内建，目标位同为末位）与 mv/ren 同族——只加 `mv` 不加 `move`
 # 会让"同一效果换命令名"仍零拦截（L-6.4 登记的 Windows 覆盖面缺口在 H-2 面上补）。
-_MOVE_CMDS = ("mv", "ren", "move")
+# HIGH-3：PS move 族 move-item/rename-item 同步纳入（与 copy-item 已在 _COPY_CMDS
+# 对称）；本元组是 move 家族全链路单点门控（收集预扫/落位候选/矩阵 move 支/
+# disposition 的 approve 分流共用），一次纳入即全链生效。此扩面同时惠及 config
+# 面存量缺口（Move-Item/Rename-Item 写受保护配置此前 PASS，随 mv 同处置
+# approve）——属预期内扩面，非附带漂移。静态口径注：Rename-Item 的 -NewName
+# 真实 PS 语义不接受路径值，但守卫按 mv 落位同款静态候选近似（approve 过拦
+# 无害：无效命令批准后由 PS 自身报错，零写入），不做 cmdlet 专属语义分叉。
+_MOVE_CMDS = ("mv", "ren", "move", "move-item", "rename-item")
 # 输出参数形态（FR-02③「等」字范围）：已知带输出文件参数的下载/输出命令
 # （curl -o/-O、wget -O、sort -o 等）其输出参数语义明确为写目标 → 判写；
 # 未知命令带 -o/-O 无法确定语义 → 放行（Q-03 低误拦优先，不为未知工具猜意图）。

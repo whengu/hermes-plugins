@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from .paths import (
+    _RULES_HERMES_MD_NORM,
     _SEP,
     _hermes_home,
     _is_guard_dir_target,
@@ -32,6 +33,7 @@ from .patterns import (
     _PS_TGT_BIND_RES,
     _PS_WRITE_RE,
     _SED_PERL_RE,
+    _TARGET_DIR_EQ_RE,
 )
 from .shellsyntax import (
     _command_word,
@@ -41,7 +43,7 @@ from .shellsyntax import (
 logger = logging.getLogger(LOGGER_NAME)
 
 def _is_dir_target_binding(seg: str, m, raw: str, norm: str) -> bool:
-    """本 token 是否为 `-t` / `--target-directory` 绑定的目标目录。
+    """本 token 是否为 `-t` / `--target-directory`（含 HIGH-1 唯一前缀缩写）绑定的目标目录。
 
     cp/install（GNU 同义）与 mv（GNU 同义，H-2 补点）共用；rsync 的 `-t` 是
     preserve-times（R4-1），调用方不得传 rsync。别名形（norm≠判定视图）只认
@@ -52,13 +54,17 @@ def _is_dir_target_binding(seg: str, m, raw: str, norm: str) -> bool:
         return False
     tv = _protect_view_norm(norm)
     home = _hermes_home()
-    if not (tv == home or tv.startswith(home + _SEP) or _is_guard_dir_target(norm)):
+    # 规则源目录（tv + /.hermes.md == 规则源常量）：仅放行 -t 绑定本身进矩阵，
+    # 收集面已按「落位候选精确等于规则源」门控（judging 的 move/-t 候选支），
+    # 本支不单独宽保 rules/ 目录（其它 basename 落位仍走放行）。
+    if not (tv == home or tv.startswith(home + _SEP) or _is_guard_dir_target(norm)
+            or tv + _SEP + ".hermes.md" == _RULES_HERMES_MD_NORM):
         return False
     before = seg[:m.start()].rstrip()
     t_hit = _COPY_T_TAIL_RE.search(before) if tv != norm else _COPY_T_RE.search(before)
     if t_hit:
         return True
-    return bool(_pair_unquote(raw).lower().startswith("--target-directory=")
+    return bool(_TARGET_DIR_EQ_RE.match(_pair_unquote(raw))
                 or _GLUED_T_RE.match(_pair_unquote(raw))
                 or _COPY_T_QUOTED_RE.search(before))
 def _move_landing_candidate(seg: str, m, norm: str):
@@ -94,8 +100,10 @@ def _move_t_target_starts(toks) -> set:
     WG-NEW-2：-t 的目标目录不是末位 token 时，末位落位候选链
     （_move_landing_candidate 要求目标在末位）不可达，内层目录目标整条零处置。
     本函数只做「哪个 token 是 -t 的值」这一步位置解析，判写仍走矩阵既有 -t 支。
-    覆盖：分列形 `-t <dir>` / `--target-directory <dir>`（含引号选项词与簇形
-    `-vt`）、粘连形 `-t<dir>` / `-t=<dir>` / `--target-directory=<dir>`、
+    覆盖：分列形 `-t <dir>` / `--target-directory <dir>`（含缩写形 `--t <dir>`，
+    HIGH-1，片段口径见 patterns）/ 引号选项词与簇形
+    `-vt`）、粘连形 `-t<dir>` / `-t=<dir>` / `--target-directory=<dir>`
+    （含缩写粘连 `--target=<dir>` / `--tar=<dir>`）、
     `--` 之后的操作数，以及 GNU getopt 允许的「选项在操作数之后」（`mv src -t dir`）。
     入参 toks 是 _PATH_TOKEN_RE 的匹配列表（调用方每段只扫一次，避免 O(n^2)）。
     """
@@ -116,7 +124,7 @@ def _move_t_target_starts(toks) -> set:
                     starts.add(toks[i + 1].start())
                     i += 2
                     continue
-            elif _GLUED_T_RE.match(raw) or raw.lower().startswith("--target-directory="):
+            elif _GLUED_T_RE.match(raw) or _TARGET_DIR_EQ_RE.match(raw):
                 # 粘连形（`-t<dir>` / `-t=<dir>` / `--target-directory=<dir>`）：
                 # 本 token 自身即值载体。
                 starts.add(toks[i].start())
@@ -244,6 +252,24 @@ def _terminal_position_is_write(seg: str, m, raw: str, norm: str, cwd: str) -> b
             return True
         return False
     if cmd in _MOVE_CMDS:
+        # HIGH-3：PS move 族命名目标与 copy-item 支同构（句子语义同 copy 支
+        # F-10-1/12-1/2，但按本 cmd 目标词分表、直接用三正则不经 ANY 门）：
+        # 本 token 由本 cmd 目标标志绑定（尾锚分列形或冒号粘连形）且段内该
+        # 标志未绑另一值 → 写；标志已绑另一值而本 token 非其绑定值 → 读
+        # （源位否决末位启发，如 `Move-Item -Destination <WS> <CFG源>`）。
+        # 无命名绑定在场（PS 位置参形）则落下方末位语义，与 mv 同口径。
+        if cmd in ("move-item", "rename-item"):
+            anch_m = _PS_TAIL_ANCHOR_RES.get(cmd)
+            bind_m = _PS_TGT_BIND_RES.get(cmd)
+            gl_m = _PS_GLUED_NAMED_RES.get(cmd)
+            if bind_m is not None and bind_m.search(seg):
+                own_m = anch_m.search(before) if anch_m else None
+                own_gl_m = bool(gl_m.match(raw)) if gl_m else False
+                if (own_m or own_gl_m) \
+                        and not bind_m.search(seg[:own_m.start()] if own_m else seg[:m.start()]) \
+                        and not bind_m.search(seg[m.end():]):
+                    return True
+                return False
         # H-2：move 族用**位置**语义，不按"是否别名形"判——受保护路径处于末位路径
         # 参数即"内容替换的目标"（与 cp 目标同处置：approve）；处于源位才是改名
         # （OOS-09/L4 用户决策：改名不拦）。旧实现拿 `_protect_view_norm(norm) != norm`

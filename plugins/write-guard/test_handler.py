@@ -2204,6 +2204,140 @@ def run_wg_new_2():
     _rec("TC-WG2-19 多 -t（两个都是 home 内层目录）→ approve", ok)
 
 
+# ---------- TC-RULES：规则源文件精确保护（用户需求） ----------
+def run_rules_source():
+    """规则源 rules/.hermes.md 纳入受保护面：全部写通道 → approve（非 block），
+    读取放行；精确匹配（归一化后全等），rules/ 其它文件 / 其它目录 .hermes.md /
+    普通 .md / 目录落位非 .hermes.md 源一律放行（不宽保整个 rules/ 目录）。
+    与 agent-core-rules 的 RULES_BY_PROFILE["default"] 路径互证（同一写死路径）。
+    纯内存入参判定，不写真实规则文件。断言值=实跑核对。"""
+    R_BACK = r"D:\myagent\workspace\rules\.hermes.md"
+    R = "D:/myagent/workspace/rules/.hermes.md"
+    RK = "write_guard:config:d:/myagent/workspace/rules/.hermes.md"
+
+    def _rk_ok(res):
+        return _is_approve(res) and res.get("rule_key") == RK
+
+    res = _call("write_file", {"path": R_BACK, "content": "x"})
+    _rec("TC-RULES-01 write_file 精确路径（反斜杠）→ approve + rule_key 精确（非 block）", _rk_ok(res))
+    res = _call("patch", {"path": R, "old_string": "a", "new_string": "b"})
+    _rec("TC-RULES-02 patch path 精确路径 → approve + rule_key 精确", _rk_ok(res))
+    res = _call("terminal", {"command": "echo x > " + R})
+    _rec("TC-RULES-03 terminal echo > 重定向 → approve（非 block）+ rule_key", _rk_ok(res))
+    res = _call("terminal", {"command": "cp evil.txt " + R})
+    _rec("TC-RULES-04 terminal cp 落点 → approve + rule_key", _rk_ok(res))
+    res = _call("terminal", {"command": "mv evil.txt " + R})
+    _rec("TC-RULES-05 terminal mv 落点 → approve + rule_key", _rk_ok(res))
+    res = _call("execute_code", {"code": "open('" + R + "', 'w').write('x')"})
+    _rec("TC-RULES-06 execute_code open('w') → approve（非 block）+ rule_key", _rk_ok(res))
+    ok = _call("terminal", {"command": "cat " + R}) is None
+    ok = ok and _call("read_file", {"path": R}) is None
+    ok = ok and _call("execute_code", {"code": "open('" + R + "', 'r').read()"}) is None
+    _rec("TC-RULES-07 读取放行：cat / read_file / open('r') → None", ok)
+    _rec("TC-RULES-08 负例：write_file rules/ 其它文件 → 放行",
+         _call("write_file", {"path": "D:/myagent/workspace/rules/other.md", "content": "x"}) is None)
+    _rec("TC-RULES-09 负例：写其它目录 .hermes.md → 放行",
+         _call("write_file", {"path": "D:/myagent/workspace/other/.hermes.md", "content": "x"}) is None)
+    ok = _call("write_file", {"path": "D:/myagent/workspace/readme.md", "content": "x"}) is None
+    ok = ok and _call("terminal", {"command": "echo x > D:/myagent/workspace/readme.md"}) is None
+    _rec("TC-RULES-10 负例：普通 .md 文档 → 放行", ok)
+    res = _call("write_file", {"path": r"D:\MYAGENT\WORKSPACE\RULES\.HERMES.MD", "content": "x"})
+    _rec("TC-RULES-11 变体：反斜杠+大写 → approve（归一化口径）", _rk_ok(res))
+    saved_cwd = _os.getcwd
+    try:
+        _set_fake_cwd(r"D:\myagent\workspace")
+        res = _call("write_file", {"path": "rules/.hermes.md", "content": "x"})
+        ok = _rk_ok(res)
+        res = _call("terminal", {"command": "echo x > rules/.hermes.md",
+                                 "workdir": r"D:\myagent\workspace"})
+        ok = ok and _rk_ok(res)
+    finally:
+        _os.getcwd = saved_cwd
+    _rec("TC-RULES-12 变体：相对路径 rules/.hermes.md（cwd=workspace / terminal workdir）→ approve", ok)
+    res = _call("write_file", {"path": "D:/myagent/workspace/project/../rules/.hermes.md", "content": "x"})
+    _rec("TC-RULES-13 变体：含 .. 段的等价写法 → approve", _rk_ok(res))
+    ok = handler._is_protected_config("d:/myagent/workspace/rules/.hermes.md")
+    ok = ok and not handler._is_protected_config("d:/myagent/workspace/rules/other.md")
+    ok = ok and not handler._is_protected_config("d:/myagent/workspace/rules")
+    ok = ok and not handler._is_protected_config("d:/myagent/workspace/other/.hermes.md")
+    ok = ok and not handler._is_protected_config("d:/myagent/workspace/rules/.hermes.md.bak")
+    _rec("TC-RULES-14 _is_protected_config 直调：精确命中，其它/目录/.bak → False（无宽匹配）", ok)
+    res = _call("terminal", {"command": "cp evil/.hermes.md D:/myagent/workspace/rules/"})
+    _rec("TC-RULES-15 目录落位：cp 源 .hermes.md → rules/ 目录 → approve", _is_approve(res))
+    ok = _is_approve(_call("terminal", {"command": "mv -t D:/myagent/workspace/rules x/.hermes.md"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "cp -t D:/myagent/workspace/rules x/.hermes.md"}))
+    _rec("TC-RULES-16 目录落位：mv -t / cp -t → rules/ 且源 .hermes.md → approve", ok)
+    ok = _call("terminal", {"command": "cp x/other.md D:/myagent/workspace/rules/"}) is None
+    ok = ok and _call("terminal", {"command": "mv -t D:/myagent/workspace/rules x/other.md"}) is None
+    ok = ok and _call("terminal", {"command": "cp -t D:/myagent/workspace/rules x/other.md"}) is None
+    _rec("TC-RULES-17 负例：落位到 rules/ 但源非 .hermes.md → 放行（不宽保目录）", ok)
+    res = _call("write_file", {"path": "/d/myagent/workspace/rules/.hermes.md", "content": "x"})
+    _rec("TC-RULES-18 变体：MSYS /d/ 盘符形态 → approve", _rk_ok(res))
+    ok = _is_approve(_call("terminal", {"command": "cp a/.HERMES.MD D:/myagent/workspace/rules/"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "mv -t D:/myagent/workspace/rules a/.HERMES.MD"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "mv a/.HERMES.MD D:/myagent/workspace/rules/"}))
+    _rec("TC-RULES-19 目录落位：源 basename 大写 .HERMES.MD → approve（归一化口径）", ok)
+    ok = _is_approve(_call("terminal", {"command": "cp a/.hermes.md b/other.md D:/myagent/workspace/rules/"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "mv a/.hermes.md b/other.md D:/myagent/workspace/rules/"}))
+    _rec("TC-RULES-20 目录落位：多源末位形（.hermes.md 非最近源）→ approve", ok)
+    # HIGH-1：--target-directory GNU 唯一前缀缩写（粘连/分列；三命令各自仅一个
+    # --t* 长选项，任一非空前缀无歧义——见 patterns 片段注释）
+    ok = _is_approve(_call("terminal", {"command": "cp --target=D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-21 HIGH-1 cp --target=<rules目录> 粘连缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "mv --target=D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-22 HIGH-1 mv --target=<rules目录> 粘连缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "install --target=D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-23 HIGH-1 install --target=<rules目录> 粘连缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "cp --t D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-24 HIGH-1 cp --t <rules目录> 分列缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "cp --tar=D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-25 HIGH-1 cp --tar=<rules目录> 粘连缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "mv --target-director=D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-26 HIGH-1 mv --target-director=<rules目录> 粘连缩写 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "mv --target=D:/myagent/.hermes config.yaml"}))
+    _rec("TC-RULES-27 HIGH-1 config 面同口径：mv --target=<home> config.yaml → approve", ok)
+    ok = _call("terminal", {"command": "cp --tarp=D:/myagent/workspace/rules/ a/.HERMES.MD"}) is None
+    ok = ok and _call("terminal", {"command": "cp --target-foo=D:/myagent/workspace/rules/ a/.HERMES.MD"}) is None
+    ok = ok and _call("terminal", {"command": "mv --target-directoryy=D:/myagent/workspace/rules/ a/.HERMES.MD"}) is None
+    _rec("TC-RULES-28 HIGH-1 负例：非前缀长选项（--tarp/--target-foo/--target-directoryy）→ 放行", ok)
+    # HIGH-2：shutil.copy/copy2 目录目标落位（execute_code 与 terminal python -c 同口径）
+    ok = _is_approve(_call("execute_code", {"code": "shutil.copy('a/.hermes.md', 'D:/myagent/workspace/rules/')"}))
+    _rec("TC-RULES-29 HIGH-2 execute_code shutil.copy → rules/ 目录 → approve", ok)
+    ok = _is_approve(_call("execute_code", {"code": "shutil.copy('a/.HERMES.MD', 'D:/myagent/workspace/rules/')"}))
+    _rec("TC-RULES-30 HIGH-2 execute_code shutil.copy 大写源名 → rules/ → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "python -c \"import shutil; shutil.copy('a/.hermes.md', 'D:/myagent/workspace/rules/')\""}))
+    _rec("TC-RULES-31 HIGH-2 terminal python -c 内嵌 shutil.copy → rules/ → approve", ok)
+    ok = _call("execute_code", {"code": "shutil.copy('a/other.md', 'D:/myagent/workspace/rules/')"}) is None
+    ok = ok and _call("execute_code", {"code": "shutil.copyfile('a/.hermes.md', 'D:/myagent/workspace/rules/')"}) is None
+    ok = ok and _call("execute_code", {"code": "shutil.move('a/.hermes.md', 'D:/myagent/workspace/rules/')"}) is None
+    _rec("TC-RULES-32 HIGH-2 负例：other.md 源 / copyfile 目录目标（真实抛错）/ shutil.move（L4 边界）→ 放行", ok)
+    ok = _is_approve(_call("execute_code", {"code": "shutil.copy('evil', 'D:/myagent/workspace/rules/.hermes.md')"}))
+    ok = ok and _call("execute_code", {"code": "shutil.copy('D:/myagent/workspace/rules/.hermes.md', 'D:/myagent/workspace/out.txt')"}) is None
+    _rec("TC-RULES-33 HIGH-2 对照：shutil.copy 精确文件目标 → approve；规则源为源位读 → 放行", ok)
+    # HIGH-3：PS move 族 Move-Item/Rename-Item 纳入 move 家族全链路
+    ok = _is_approve(_call("terminal", {"command": "Move-Item evil D:/myagent/workspace/rules/.hermes.md"}))
+    _rec("TC-RULES-34 HIGH-3 Move-Item 精确目标 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Move-Item a/.HERMES.MD D:/myagent/workspace/rules/"}))
+    _rec("TC-RULES-35 HIGH-3 Move-Item 目录落位 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": 'pwsh -Command "Move-Item evil D:/myagent/workspace/rules/.hermes.md"'}))
+    _rec("TC-RULES-36 HIGH-3 pwsh -Command Move-Item → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Rename-Item evil D:/myagent/workspace/rules/.hermes.md"}))
+    _rec("TC-RULES-37 HIGH-3 Rename-Item 精确目标 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Rename-Item a/.HERMES.MD D:/myagent/workspace/rules/"}))
+    _rec("TC-RULES-38 HIGH-3 Rename-Item 目录落位 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Move-Item -Destination D:/myagent/workspace/rules/.hermes.md evil.txt"}))
+    _rec("TC-RULES-39 HIGH-3 Move-Item -Destination 前置精确目标 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Move-Item -Destination:D:/myagent/workspace/rules/.hermes.md evil.txt"}))
+    _rec("TC-RULES-40 HIGH-3 Move-Item -Destination: 粘连精确目标 → approve", ok)
+    ok = _is_approve(_call("terminal", {"command": "Move-Item -Destination D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    ok = ok and _is_approve(_call("terminal", {"command": "Move-Item -Destination:D:/myagent/workspace/rules/ a/.HERMES.MD"}))
+    _rec("TC-RULES-41 HIGH-3 Move-Item -Destination（分列/粘连）目录落位 → approve", ok)
+    ok = _call("terminal", {"command": "Move-Item D:/myagent/workspace/rules/.hermes.md D:/myagent/workspace/out.txt"}) is None
+    ok = ok and _call("terminal", {"command": "Move-Item -Destination D:/myagent/workspace/out.txt D:/myagent/workspace/rules/.hermes.md"}) is None
+    ok = ok and _call("terminal", {"command": "Move-Item a/other.md D:/myagent/workspace/rules/"}) is None
+    _rec("TC-RULES-42 HIGH-3 负例：Move-Item 源位移出 / -Destination 已绑他值源位 / other.md 落位 → 放行", ok)
+
+
 run_a_basic()
 run_a_variants()
 run_a_terminal()
@@ -2235,6 +2369,7 @@ run_r17_fixes()
 run_r18_fixes()
 run_audit_fixes()
 run_wg_new_2()
+run_rules_source()
 run_x_invariants()
 run_scheduler()
 run_exception_isolation()

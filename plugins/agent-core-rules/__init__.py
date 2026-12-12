@@ -821,7 +821,52 @@ def _profile_path_hint(session_info: object) -> Path | None:
     return rules_path if decision == "inject" else None
 
 
+def _raise_kernel_section_caps() -> None:
+    """把内核的 section 预算放宽到能装下整份规则文件。
+
+    上游的 4k 单节 / 8k 总量是按「小片段插件」定的；完整规则文件必然超限，而超限是
+    **整段静默丢弃**（dispatch 里 ``continue`` + WARNING），用户的规则一条都进不了
+    prompt。这里改运行时常量而不是改源码：升级只重建源码树与 install workspace，
+    不会冲掉本插件。
+
+    必须同时改两个模块，缺一即失效：
+      - ``hermes_cli.plugins_dispatch``：渲染期总量判定直接用模块全局；
+      - ``hermes_cli.plugins``：注册期校验与冻结快照恢复经 facade 取值，而 facade
+        是 by-value 重导出，只改 dispatch 不会自动传过去。
+    改完自检：任一读取点仍看到旧值就记 ERROR，不静默降级。
+    """
+    caps = (
+        ("MAX_SYSTEM_PROMPT_SECTION_CHARS", 1_000_000),
+        ("MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS", 4_000_000),
+    )
+    modules: list[tuple[str, Any]] = []
+    for module_name in ("hermes_cli.plugins_dispatch", "hermes_cli.plugins"):
+        try:
+            modules.append((module_name, importlib.import_module(module_name)))
+        except Exception as exc:  # noqa: BLE001 - 降级必须留下可查的痕迹
+            logger.error(
+                "agent-core-rules: 无法导入 %s，section 预算无法放宽: %s: %s",
+                module_name, type(exc).__name__, exc)
+    for _, module in modules:
+        for attr, value in caps:
+            if hasattr(module, attr):
+                setattr(module, attr, value)
+    stale = [
+        f"{module_name}.{attr}={getattr(module, attr, '?')}"
+        for module_name, module in modules
+        for attr, expected in caps
+        if getattr(module, attr, None) != expected
+    ]
+    if stale:
+        logger.error(
+            "agent-core-rules: section 预算放宽未完全生效 → %s；规则仍可能被整段丢弃",
+            ", ".join(stale))
+
+
 def register(ctx) -> None:
+    # 先把内核预算抬到能容纳完整规则文件，再算本 section 的声明值（下面按运行中上限
+    # 夹紧），否则注册/渲染会按上游 4k/8k 把规则整段丢掉。
+    _raise_kernel_section_caps()
     # 先接管内核的 session_info 构造：这是 profile 判定可信度的唯一来源。失败不阻断
     # section 注册（退化到旧行为并 WARNING），否则连规则/告警都没了。
     try:

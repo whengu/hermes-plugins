@@ -84,12 +84,118 @@ EXPECTED_CHANGES = {
         "approve",
         "write_guard:config:d:/myagent/.hermes/profiles",
     ),
+    # 规则源精确分支（用户需求）：基线对 rules/.hermes.md 一律 PASS（home 之外 +.md），
+    # 新实现纳入受保护面且一切写形态统一 approve（授权修订须经审批放行，非 block）。
+    "RULES-write_file规则源": (
+        "规则源纳入受保护面：write_file 写 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES-patch规则源": (
+        "规则源纳入受保护面：patch 写 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES-terminal-echo规则源": (
+        "规则源纳入受保护面：terminal echo > rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES-terminal-cp规则源": (
+        "规则源纳入受保护面：terminal cp 落点 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES-terminal-mv规则源": (
+        "规则源纳入受保护面：terminal mv 落点 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    # HIGH-1/2/3 复核修复（TC-RULES-21..42）：基线三族形态均为 PASS（缩写长选项
+    # 不识别 / shutil 目录目标不展开落位候选 / move-item·rename-item 不在 move
+    # 家族），新实现统一 approve。落位到目录时 rule_key 以落位目标目录 norm 为
+    # 粒度（terminal 既有 WG2 口径）；shutil 落位 norm=落位候选文件（HIGH-2）。
+    "RULES2-cp缩写target规则目录": (
+        "HIGH-1：cp --target=<rules目录> 缩写粘连原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules",
+    ),
+    "RULES2-cp分列--t规则目录": (
+        "HIGH-1：cp --t <rules目录> 缩写分列原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules",
+    ),
+    "RULES2-mv缩写target-director规则目录": (
+        "HIGH-1：mv --target-director=<rules目录> 缩写粘连原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules",
+    ),
+    "RULES2-shutil-copy规则目录": (
+        "HIGH-2：execute_code shutil.copy 至 rules/ 目录原 PASS → approve（落位候选）",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES2-terminal-python-shutil规则目录": (
+        "HIGH-2：terminal python -c 内嵌 shutil.copy 至 rules/ 目录原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES2-Move-Item精确": (
+        "HIGH-3：Move-Item 精确目标 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES2-Move-Item落位": (
+        "HIGH-3：Move-Item 落位至 rules/ 目录原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules",
+    ),
+    "RULES2-Rename-Item精确": (
+        "HIGH-3：Rename-Item 精确目标 rules/.hermes.md 原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules/.hermes.md",
+    ),
+    "RULES2-Rename-Item落位": (
+        "HIGH-3：Rename-Item 落位至 rules/ 目录原 PASS → approve",
+        "approve",
+        "write_guard:config:d:/myagent/workspace/rules",
+    ),
 }
 
 
 H = "D:/myagent/.hermes"
 HD = "D:\\myagent\\.hermes"
 G = H + "/plugins/write-guard/handler.py"
+RULES = "D:/myagent/workspace/rules/.hermes.md"
+
+# ---- TC-RULES：规则源精确分支（预期变更已在 EXPECTED_CHANGES 登记）----
+case("RULES-write_file规则源", "write_file", {"path": RULES, "content": "x"})
+case("RULES-patch规则源", "patch", {"path": RULES, "old_string": "a", "new_string": "b"})
+case("RULES-terminal-echo规则源", "terminal", {"command": "echo x > " + RULES})
+case("RULES-terminal-cp规则源", "terminal", {"command": "cp evil.txt " + RULES})
+case("RULES-terminal-mv规则源", "terminal", {"command": "mv evil.txt " + RULES})
+case("RULES-读cat放行", "terminal", {"command": "cat " + RULES})
+case("RULES-其它文件放行", "write_file",
+     {"path": "D:/myagent/workspace/rules/other.md", "content": "x"})
+# HIGH-1/2/3 复核探针（预期变更已在 EXPECTED_CHANGES 登记，TC-RULES-21..42 同源）
+case("RULES2-cp缩写target规则目录", "terminal",
+     {"command": "cp --target=D:/myagent/workspace/rules/ a/.HERMES.MD"})
+case("RULES2-cp分列--t规则目录", "terminal",
+     {"command": "cp --t D:/myagent/workspace/rules/ a/.HERMES.MD"})
+case("RULES2-mv缩写target-director规则目录", "terminal",
+     {"command": "mv --target-director=D:/myagent/workspace/rules/ a/.HERMES.MD"})
+case("RULES2-shutil-copy规则目录", "execute_code",
+     {"code": "shutil.copy('a/.hermes.md', 'D:/myagent/workspace/rules/')"})
+case("RULES2-terminal-python-shutil规则目录", "terminal",
+     {"command": 'python -c "import shutil; shutil.copy(\'a/.hermes.md\', \'D:/myagent/workspace/rules/\')"'})
+case("RULES2-Move-Item精确", "terminal",
+     {"command": "Move-Item evil " + RULES})
+case("RULES2-Move-Item落位", "terminal",
+     {"command": "Move-Item a/.HERMES.MD D:/myagent/workspace/rules/"})
+case("RULES2-Rename-Item精确", "terminal",
+     {"command": "Rename-Item evil " + RULES})
+case("RULES2-Rename-Item落位", "terminal",
+     {"command": "Rename-Item a/.HERMES.MD D:/myagent/workspace/rules/"})
 
 # ---- 三个 HIGH 的原始攻击形态 + 同族变体（重构后必须仍按现状判定）----
 case("H1-V4A-Update-守卫源码", "patch",

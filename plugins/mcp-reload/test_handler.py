@@ -29,7 +29,7 @@ D:\\myagent\\workspace\\project\\hermes-plugins-audit\\mcp-reload.md 的 HIGH/ME
    降级路径同样复查结果、计数、3 次后停止
 
 运行：``python test_handler.py``（无需 pytest；退出码 0 = 全绿）。
-内核契约（真实 ``tools.mcp_tool_lifecycle`` / ``get_mcp_status``）见 ``test_kernel_contract.py``，
+内核契约（真实 ``tools.mcp.runtime`` / ``get_mcp_status``）见 ``test_kernel_contract.py``，
 需用 Hermes 运行环境的 python 执行。
 """
 
@@ -689,7 +689,7 @@ def case_capability_missing_disables(handler: Any, patch: _Patcher, cap: _LogCap
     patch.setattr(handler, "_get_status", lambda: status_calls.append(1) or [])
 
     def _probe(module_name: str, attr: str) -> Any:
-        if module_name == "tools.mcp_tool_lifecycle":
+        if module_name == "tools.mcp.runtime":
             raise ImportError("module moved")
         return object()
 
@@ -698,7 +698,7 @@ def case_capability_missing_disables(handler: Any, patch: _Patcher, cap: _LogCap
     async def _run() -> None:
         await handler.on_pre_gateway_dispatch(_make_event(), gateway=None)
         assert handler._state.disabled is True
-        assert "tools.mcp_tool_lifecycle.shutdown_mcp_servers" in handler._state.disabled_reason
+        assert "tools.mcp.runtime.shutdown_mcp_servers" in handler._state.disabled_reason
         await handler.on_pre_gateway_dispatch(_make_event(), gateway=None)
 
     asyncio.run(_run())

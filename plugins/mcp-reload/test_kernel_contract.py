@@ -3,9 +3,9 @@
 
 与 ``test_handler.py`` 的分工：
 - ``test_handler.py``：纯标准库单测，打桩内核，验证插件自己的判定/分支逻辑。
-- 本文件：**不启动任何服务进程**，直接 import 当前运行内核的 ``tools.mcp_tool`` /
-  ``tools.mcp_tool_lifecycle`` / ``tools.mcp_tool_discovery`` / ``tools.registry``，用真实的
-  ``_servers`` / ``_server_scope_keys`` 数据结构调用真实函数，验证：
+- 本文件：**不启动任何服务进程**，直接 import 当前运行内核的 ``tools.mcp.models``（typed
+  ``MCPRuntimeStore`` 单例）/ ``tools.mcp.manager`` / ``tools.mcp.runtime`` /
+  ``tools.registry``，用真实的 ``servers`` / ``scope_keys`` 数据结构调用真实函数，验证：
   1. ``get_mcp_status()`` 在「session 已发布、工具名未写入」时确实返回 connected && tools==0
      （HIGH-3 的中间态前提）；
   2. ``shutdown_mcp_servers(scope=...)`` 只拆该 scope 的连接，另一个 profile 不受影响
@@ -14,11 +14,11 @@
   4. ``registry.current_scope_key()`` 随 ``set_hermes_home_override`` 变化
      （降级路径 scope 计算的真实语义）。
 
-运行（必须用 Hermes 运行环境的 python，普通 python 会打印 SKIP 并返回 0）：
+运行（必须用 Hermes 运行环境的 python，普通 python 会打印 SKIP 并返回 2）：
 
     <venv>/Scripts/python.exe test_kernel_contract.py
 
-退出码 0 = 全绿或跳过；1 = 有失败。
+退出码 0 = 全绿；1 = 有失败；2 = 环境不适用（打印 [SKIP]，一个用例都没跑，不得 exit 0）。
 """
 
 from __future__ import annotations
@@ -51,12 +51,50 @@ class FakeServer:
         self.session = None
 
 
-def _kernel_modules() -> tuple[Any, Any, Any, Any]:
-    from tools import mcp_tool as core
-    from tools.mcp_tool_discovery import get_mcp_status
-    from tools.mcp_tool_loop import _ensure_mcp_loop, _stop_mcp_loop
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+class _CoreAdapter:
+    """把新内核 typed ``MCPRuntimeStore`` 映射回本文件用例熟悉的旧名。
 
+    新内核把 former ``tools.mcp_tool`` 的模块全局（``_servers`` 等）收进
+    ``tools.mcp.models.get_runtime_store()`` 单例：``servers`` / ``scope_keys`` /
+    ``tool_scopes`` / ``connecting`` / ``connect_errors`` / ``lock``。本适配器只做
+    属性转发（返回同一 dict/set/lock 对象），用例对账本的写入与真实
+    ``get_mcp_status`` / ``shutdown_mcp_servers`` 读到的是同一份数据，判定不变。
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    @property
+    def _lock(self) -> Any:
+        return self._store.lock
+
+    @property
+    def _servers(self) -> Any:
+        return self._store.servers
+
+    @property
+    def _server_scope_keys(self) -> Any:
+        return self._store.scope_keys
+
+    @property
+    def _server_tool_scopes(self) -> Any:
+        return self._store.tool_scopes
+
+    @property
+    def _server_connecting(self) -> Any:
+        return self._store.connecting
+
+    @property
+    def _server_connect_errors(self) -> Any:
+        return self._store.connect_errors
+
+
+def _kernel_modules() -> tuple[Any, Any, Any, Any]:
+    from tools.mcp.manager import get_mcp_status
+    from tools.mcp.models import get_runtime_store
+    from tools.mcp.runtime import _ensure_mcp_loop, _stop_mcp_loop, shutdown_mcp_servers
+
+    core = _CoreAdapter(get_runtime_store())
     return core, get_mcp_status, shutdown_mcp_servers, (_ensure_mcp_loop, _stop_mcp_loop)
 
 
@@ -182,7 +220,7 @@ def case_scope_key_follows_home_override(_core: Any, _get_status: Any, _shutdown
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def case_handler_reads_real_status(_core: Any, get_status: Any, _shutdown: Any, _loop: Any) -> None:
+def case_handler_reads_real_status(core: Any, get_status: Any, _shutdown: Any, _loop: Any) -> None:
     """用真实 ``get_mcp_status`` 输出驱动 handler 的检测：中间态不命中、归零后需持续确认。"""
     import importlib.util
 
@@ -192,8 +230,6 @@ def case_handler_reads_real_status(_core: Any, get_status: Any, _shutdown: Any, 
     module: Any = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module._state = module._State()
-
-    from tools import mcp_tool as core
 
     _reset_ledgers(core)
     server = FakeServer("srv", tools=())
@@ -365,7 +401,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 - 普通 python 环境没有内核模块
         print(f"[SKIP] 无法 import Hermes 内核模块（{type(exc).__name__}: {exc}）")
         print("       请用 Hermes 运行环境的 python 执行本文件。")
-        return 0
+        return 2
 
     snap = _snapshot(core)
     failures = 0

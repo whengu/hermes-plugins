@@ -57,6 +57,7 @@ one-shot / finite 回合没人能回答（clarify 直接 undelivered、审批按
 设计约束（不变）：纯观察者（返回值恒 None）；无子进程、无 shell；通知失败不拖垮回合。
 """
 
+import importlib
 import logging
 import threading
 
@@ -154,16 +155,19 @@ def _get_toaster():
     global _toaster
     with _lock:
         if _toaster is None:
-            from windows_toasts import WindowsToaster
-
-            _toaster = WindowsToaster("Hermes Agent")
+            # windows_toasts 是可选运行时依赖（Hermes venv 未装），用字符串模块名
+            # 动态加载避免静态检查的 unresolved-import；ImportError 由 _deliver
+            # 的 try/except 捕获后静默降级（见 _record_failure），不在此处吞。
+            _wt = importlib.import_module("windows_toasts")
+            _toaster = getattr(_wt, "WindowsToaster")("Hermes Agent")
     return _toaster
 
 
 def _deliver(title, body):
     try:
-        from windows_toasts import Toast, ToastDuration
-
+        _wt = importlib.import_module("windows_toasts")
+        Toast = getattr(_wt, "Toast")
+        ToastDuration = getattr(_wt, "ToastDuration")
         toast = Toast(
             text_fields=[_clean(title, _TITLE_MAX), _clean(body, _CLEAN_MAX)],
             duration=ToastDuration.Long,  # ~25s；默认 Short(~7s) 用户实测来不及看

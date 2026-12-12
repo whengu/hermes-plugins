@@ -71,14 +71,14 @@ def _install_stubs() -> None:
     setattr(agent_pkg, "web_search_provider", wsp)
 
     tools_pkg = types.ModuleType("tools")
-    interrupt = types.ModuleType("tools.interrupt")
-    setattr(interrupt, "is_interrupted", _fake_is_interrupted)
-    setattr(tools_pkg, "interrupt", interrupt)
+    context = types.ModuleType("tools.context")
+    setattr(context, "is_interrupted", _fake_is_interrupted)
+    setattr(tools_pkg, "context", context)
 
     sys.modules["agent"] = agent_pkg
     sys.modules["agent.web_search_provider"] = wsp
     sys.modules["tools"] = tools_pkg
-    sys.modules["tools.interrupt"] = interrupt
+    sys.modules["tools.context"] = context
 
 
 def _load_provider() -> Any:
@@ -203,6 +203,39 @@ def case_interrupted_short_circuits(provider: Any, _module: Any) -> None:
         INTERRUPTED["value"] = False
     assert resp == {"success": False, "error": "Interrupted"}, resp
     assert CALLS == [], "中断后不得继续发请求"
+
+
+def case_missing_interrupt_module_degrades(provider: Any, _module: Any) -> None:
+    """``tools.context`` 不可见时降级：不外抛异常、不伪造成功。
+
+    未配置 URL 时仍走可用性检查返回 ``success=False``；配置齐全时落到真实
+    （mock）请求路径，由请求结果决定 success，而不是靠 ImportError 假成功。
+    """
+    saved = sys.modules.pop("tools.context", None)
+    tools_pkg = sys.modules.get("tools")
+    saved_attr = getattr(tools_pkg, "context", None) if tools_pkg is not None else None
+    if tools_pkg is not None and hasattr(tools_pkg, "context"):
+        delattr(tools_pkg, "context")
+    try:
+        ENV.pop("SEARCHAPI_URL", None)
+        CALLS.clear()
+        resp = provider.search("x", 3)
+        assert resp == {"success": False, "error": "SEARCHAPI_URL is not set"}, resp
+        assert CALLS == [], "降级后未配置 URL 不得发起请求"
+
+        ENV["SEARCHAPI_URL"] = "http://h:1/api"
+        resp = _search(
+            provider,
+            3,
+            {"results": [], "engine_status": {"bing": {"status": "ok"}}},
+        )
+        assert resp["success"] is True, f"降级后应走真实请求路径，实得 {resp!r}"
+        assert CALLS, "降级后配置齐全必须真实发起请求（mock）"
+    finally:
+        if saved is not None:
+            sys.modules["tools.context"] = saved
+        if tools_pkg is not None and saved_attr is not None:
+            setattr(tools_pkg, "context", saved_attr)
 
 
 def case_timeout_split_and_configurable(provider: Any, _module: Any) -> None:
@@ -349,6 +382,7 @@ CASES: List[tuple[str, Callable[[Any, Any], None]]] = [
     ("results 非数组 → 失败字典", case_non_list_results_rejected),
     ("HTTP 错误保留响应体", case_http_error_keeps_body),
     ("中断短路", case_interrupted_short_circuits),
+    ("中断模块缺失时降级不外抛", case_missing_interrupt_module_degrades),
     ("connect/read 超时分开且可配", case_timeout_split_and_configurable),
     ("结果行形状与 position 重排", case_rows_skip_junk),
     ("stale 留 WARNING", case_stale_logs_warning),
@@ -357,7 +391,7 @@ CASES: List[tuple[str, Callable[[Any, Any], None]]] = [
 
 
 def main() -> int:
-    saved_modules = {k: sys.modules.get(k) for k in ("agent", "agent.web_search_provider", "tools", "tools.interrupt")}
+    saved_modules = {k: sys.modules.get(k) for k in ("agent", "agent.web_search_provider", "tools", "tools.context")}
     saved_get = httpx.get
     _install_stubs()
     setattr(httpx, "get", _fake_get)

@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import logging
 import os
@@ -86,14 +87,29 @@ def case(fn: Callable[[Any], None]) -> Callable[[Any], None]:
 
 @case
 def _(mod) -> None:
-    """default profile 注入真实规则，且来源头指向 default 的规则文件"""
+    """default profile 注入规则（临时规则文件隔离，不依赖真实规则文件与内核预算）"""
     with tempfile.TemporaryDirectory() as tmp:
-        # 显式给 cwd：避免真实 workspace 里若有残留文件就把冲突告警混进来（断言仍会过，
-        # 但用例就不再只锁"注入"这一件事）。
-        out = mod._load_rules(_frozen({"profile_name": "default", "profile_resolved": True, "cwd": tmp}))
-    assert out.strip(), "default 必须注入内容"
-    assert "以下规则来自项目规则文件" in out
-    assert str(mod.RULES_BY_PROFILE["default"]) in out, "来源头必须指向实际读取的文件"
+        # 隔离：把 default 映射到临时规则文件并给干净 cwd，不读真实规则文件。
+        # 真实文件超过旧内核单节上限（4000）时，在装有 hermes_cli 的解释器里
+        # _load_rules 会按真实预算自查转失效通知——那是环境差异，不是 gate 语义。
+        # 临时小文件在任何解释器下都低于 4000/8000 上限，结论一致。
+        rules = Path(tmp) / "rules" / ".hermes.md"
+        rules.parent.mkdir(parents=True)
+        rules.write_text("# 隔离测试规则 MARKER\n", encoding="utf-8")
+        clean_cwd = Path(tmp) / "clean"
+        clean_cwd.mkdir()
+        original = mod.RULES_BY_PROFILE["default"]
+        mod.RULES_BY_PROFILE["default"] = rules
+        try:
+            out = mod._load_rules(
+                _frozen({"profile_name": "default", "profile_resolved": True, "cwd": str(clean_cwd)}))
+        finally:
+            mod.RULES_BY_PROFILE["default"] = original
+        assert out.strip(), "default 必须注入内容"
+        assert "隔离测试规则 MARKER" in out, "必须注入临时规则文件的全文"
+        assert "以下规则来自项目规则文件" in out
+        assert str(rules) in out, "来源头必须指向实际读取的临时规则文件"
+        assert "核心规则注入失败" not in out, "隔离小文件不应触发预算/读取失效"
 
 
 @case
@@ -518,6 +534,161 @@ def _(mod) -> None:
     assert registered and registered[0][0] == mod.SECTION_ID, registered
 
 
+# ── 内核 section 预算放宽（_raise_kernel_section_caps） ───────────────────────
+# 两个读取点（hermes_cli.plugins_dispatch 渲染期、hermes_cli.plugins 注册期 facade）
+# 都是 by-value 常量，只改一处即失效。以下用例一律装 fake 模块进 sys.modules，
+# 不碰真实 hermes_cli 对象（system python 里它根本不存在，venv 里改它会污染同进程）。
+
+_KERNEL_MODULE_NAMES = ("hermes_cli", "hermes_cli.plugins_dispatch", "hermes_cli.plugins")
+_MISSING_MODULE: Any = object()
+
+
+def _swap_kernel_modules(replacements: dict[str, Any]) -> dict[str, Any]:
+    """把 replacements 装进 sys.modules，返回可供 _restore_kernel_modules 还原的存档。"""
+    saved: dict[str, Any] = {name: sys.modules.get(name, _MISSING_MODULE)
+                             for name in _KERNEL_MODULE_NAMES}
+    for name, module in replacements.items():
+        sys.modules[name] = module
+    return saved
+
+
+def _restore_kernel_modules(saved: dict[str, Any]) -> None:
+    for name, module in saved.items():
+        if module is _MISSING_MODULE:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
+
+
+def _fake_kernel_module(name: str, section: int | None, total: int | None) -> types.ModuleType:
+    fake = types.ModuleType(name)
+    if section is not None:
+        setattr(fake, "MAX_SYSTEM_PROMPT_SECTION_CHARS", section)
+    if total is not None:
+        setattr(fake, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS", total)
+    return fake
+
+
+def _fake_kernel_parent() -> types.ModuleType:
+    parent = types.ModuleType("hermes_cli")
+    parent.__path__ = []
+    return parent
+
+
+@case
+def _(mod) -> None:
+    """_raise_kernel_section_caps：两模块常量被放宽到 1_000_000 / 4_000_000 且无 ERROR"""
+    dispatch = _fake_kernel_module("hermes_cli.plugins_dispatch", 4000, 8000)
+    facade = _fake_kernel_module("hermes_cli.plugins", 4000, 8000)
+    saved = _swap_kernel_modules({
+        "hermes_cli": _fake_kernel_parent(),
+        "hermes_cli.plugins_dispatch": dispatch,
+        "hermes_cli.plugins": facade,
+    })
+    handler, records = _capture_warnings(mod)
+    try:
+        mod._raise_kernel_section_caps()
+    finally:
+        mod.logger.removeHandler(handler)
+        _restore_kernel_modules(saved)
+    for fake, label in ((dispatch, "plugins_dispatch"), (facade, "plugins")):
+        assert getattr(fake, "MAX_SYSTEM_PROMPT_SECTION_CHARS") == 1_000_000, label
+        assert getattr(fake, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS") == 4_000_000, label
+    assert not any(r.levelno >= logging.ERROR for r in records), \
+        [r.getMessage() for r in records]
+
+
+@case
+def _(mod) -> None:
+    """_raise_kernel_section_caps：缺模块/缺属性时记 ERROR 且不抛异常，其余模块照常放宽"""
+    # 阶段一：dispatch 模块导入失败 → ERROR 点名该模块，facade 仍放宽，不抛。
+    facade = _fake_kernel_module("hermes_cli.plugins", 4000, 8000)
+    saved = _swap_kernel_modules({
+        "hermes_cli": _fake_kernel_parent(),
+        "hermes_cli.plugins": facade,
+    })
+    real_import = importlib.import_module
+
+    def _flaky_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "hermes_cli.plugins_dispatch":
+            raise ModuleNotFoundError("模拟缺模块")
+        return real_import(name, *args, **kwargs)
+
+    handler, records = _capture_warnings(mod)
+    setattr(importlib, "import_module", _flaky_import)
+    try:
+        mod._raise_kernel_section_caps()
+    finally:
+        setattr(importlib, "import_module", real_import)
+        mod.logger.removeHandler(handler)
+        _restore_kernel_modules(saved)
+    assert getattr(facade, "MAX_SYSTEM_PROMPT_SECTION_CHARS") == 1_000_000
+    assert getattr(facade, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS") == 4_000_000
+    assert any(r.levelno >= logging.ERROR and "无法导入 hermes_cli.plugins_dispatch" in r.getMessage()
+               for r in records), [r.getMessage() for r in records]
+
+    # 阶段二：dispatch 缺总量属性 → ERROR 点名未生效项，已有属性仍放宽，不抛、不补造属性。
+    partial = _fake_kernel_module("hermes_cli.plugins_dispatch", 4000, None)
+    facade2 = _fake_kernel_module("hermes_cli.plugins", 4000, 8000)
+    saved2 = _swap_kernel_modules({
+        "hermes_cli": _fake_kernel_parent(),
+        "hermes_cli.plugins_dispatch": partial,
+        "hermes_cli.plugins": facade2,
+    })
+    handler2, records2 = _capture_warnings(mod)
+    try:
+        mod._raise_kernel_section_caps()
+    finally:
+        mod.logger.removeHandler(handler2)
+        _restore_kernel_modules(saved2)
+    assert getattr(partial, "MAX_SYSTEM_PROMPT_SECTION_CHARS") == 1_000_000
+    assert getattr(partial, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS", None) is None, \
+        "缺失属性不得被凭空造出（旧内核没有这个符号时呈现出来的是缺失，而非被静默补齐）"
+    assert getattr(facade2, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS") == 4_000_000
+    assert any(r.levelno >= logging.ERROR and "未完全生效" in r.getMessage()
+               and "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS" in r.getMessage()
+               for r in records2), [r.getMessage() for r in records2]
+
+
+@case
+def _(mod) -> None:
+    """register 调用后 caps 生效：两模块常量放宽且 section 按放宽后上限声明"""
+    dispatch = _fake_kernel_module("hermes_cli.plugins_dispatch", 4000, 8000)
+    facade = _fake_kernel_module("hermes_cli.plugins", 4000, 8000)
+    saved = _swap_kernel_modules({
+        "hermes_cli": _fake_kernel_parent(),
+        "hermes_cli.plugins_dispatch": dispatch,
+        "hermes_cli.plugins": facade,
+    })
+    saved_kernel = (mod._KERNEL_MODULE, mod._KERNEL_RESOLVED)
+    saved_patch = mod._install_profile_resolution_patch
+    registered: list[tuple] = []
+
+    class _Ctx:
+        def register_system_prompt_section(self, sid, content, *, position, max_chars):
+            registered.append((sid, position, max_chars))
+
+        def register_hook(self, name, cb):
+            registered.append((name,))
+
+    # _kernel_limits 走 _kernel_module 的模块级缓存：不重置会读到先前用例缓存的
+    # 真/空模块，register 的声明值就与本次 fake 的放宽无关了。
+    mod._KERNEL_MODULE = None
+    mod._KERNEL_RESOLVED = False
+    setattr(mod, "_install_profile_resolution_patch", lambda: (False, "caps 测试替身"))
+    try:
+        mod.register(_Ctx())
+    finally:
+        setattr(mod, "_install_profile_resolution_patch", saved_patch)
+        mod._KERNEL_MODULE, mod._KERNEL_RESOLVED = saved_kernel
+        _restore_kernel_modules(saved)
+    assert getattr(dispatch, "MAX_SYSTEM_PROMPT_SECTION_CHARS") == 1_000_000
+    assert getattr(dispatch, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS") == 4_000_000
+    assert getattr(facade, "MAX_SYSTEM_PROMPT_SECTION_CHARS") == 1_000_000
+    assert getattr(facade, "MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS") == 4_000_000
+    assert registered == [(mod.SECTION_ID, "after_memory", 1_000_000)], registered
+
+
 # ── 目录卫生守卫（MEDIUM-2） ───────────────────────────────────────────────────
 
 def _conflict_fixture(base: Path) -> Path:
@@ -600,11 +771,18 @@ def _(mod) -> None:
 
 @case
 def _(mod) -> None:
-    """session_info 的 cwd 真的驱动守卫（端到端走 _load_rules）"""
+    """session_info 的 cwd 真的驱动守卫（端到端走 _load_rules，临时规则文件隔离）"""
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        _conflict_fixture(base)
-        out = mod._load_rules(_frozen({"profile_name": "default", "profile_resolved": True, "cwd": str(base)}))
+        # 隔离：注入 fixture 自带的临时小规则文件，不读真实规则文件——真实文件在
+        # 装有 hermes_cli 的解释器里会先撞旧内核预算转失效通知，冲突告警根本走不到。
+        rules = _conflict_fixture(base)
+        original = mod.RULES_BY_PROFILE["default"]
+        mod.RULES_BY_PROFILE["default"] = rules
+        try:
+            out = mod._load_rules(_frozen({"profile_name": "default", "profile_resolved": True, "cwd": str(base)}))
+        finally:
+            mod.RULES_BY_PROFILE["default"] = original
         assert "规则文件冲突" in out, "cwd 下的自动发现文件未被报出"
         assert str(base / "AGENTS.override.md") in out, "告警必须给出具体文件路径"
 

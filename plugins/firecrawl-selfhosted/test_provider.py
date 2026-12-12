@@ -10,7 +10,10 @@
   - 目标站状态码（MEDIUM-1）：403/404 页要变成 ``HTTP <code> from origin`` 错误；
   - SDK 缺失（MEDIUM-2）：报错里必须带 ``hermes pm install --extra firecrawl``；
   - 自建 URL（MEDIUM-3）：picker 行的 name 与 env_vars 指向自建入口；
-  - 网关分支（MEDIUM-4）：``use_gateway: true`` 且网关不可用时不能叫用户去设 key/url；
+  - 网关分支（MEDIUM-4）：``"nous"`` 选择（旧 ``use_gateway: true`` 的映射值）且网关
+    不可用时不能叫用户去设 key/url；选择按能力分（search/extract 各自的 pin 优先于
+    共享选择）；
+  - 中断短路：``tools.context.is_interrupted`` 为真时 search/extract 都不建客户端；
   - 前缀补丁（MEDIUM-5）：SDK 内部结构漂移要报有指向性的错，而不是裸 AttributeError；
     补丁被静默忽略时必须在 WARNING 级别可见（本机 ``logging.level: WARNING``）；
   - 线程/超时边界：客户端构造（首次会 import SDK、lean 安装时还可能真装包）必须发生在
@@ -56,7 +59,12 @@ def _reset() -> None:
             # 默认给自建地址：否则每条用例都会先在 _get_firecrawl_client 里撞
             # "Web tools are not configured"，测不到真正的分支。
             "env": {"FIRECRAWL_API_URL": "http://host:9801/firecrawl"},
-            "prefers_gateway": False,
+            # 存储的 web 选择（None=未配置）。``"nous"`` = 管理网关（旧
+            # ``web.use_gateway: true`` 在内核里映射到同一个值）；
+            # ``web_selection_by_capability`` 按 search/extract 分开给值时优先。
+            "web_selection": None,
+            "web_selection_by_capability": {},
+            "interrupted": False,
             "managed_gateway": None,
             "safe": True,
             "safe_for": {},
@@ -95,11 +103,14 @@ def _check_website_access(url: str) -> Any:
 
 
 def _is_interrupted() -> bool:
-    return False
+    return bool(BEHAVIOR.get("interrupted"))
 
 
-def _prefers_gateway(section: str) -> bool:
-    return bool(BEHAVIOR["prefers_gateway"])
+def _read_web_capability_selection(capability: str | None = None) -> Any:
+    by_capability = BEHAVIOR.get("web_selection_by_capability") or {}
+    if capability is not None and capability in by_capability:
+        return by_capability[capability]
+    return BEHAVIOR.get("web_selection")
 
 
 def _resolve_managed_tool_gateway(vendor: str, token_reader: Any = None) -> Any:
@@ -158,19 +169,23 @@ def _install_stubs() -> None:
     )
     backend = _stub(
         "tools.tool_backend_helpers",
-        prefers_gateway=_prefers_gateway,
+        NOUS_MANAGED_PROVIDER="nous",
+        read_web_capability_selection=_read_web_capability_selection,
         managed_nous_tools_enabled=_managed_nous_tools_enabled,
         nous_tool_gateway_unavailable_message=_nous_tool_gateway_unavailable_message,
     )
-    url_safety = _stub("tools.url_safety", is_safe_url=_is_safe_url)
+    # SSRF 门与中断谓词的内核新家：provider 从真实模块导入，桩必须装在同名模块上，
+    # 否则导入路径漂移回去时用例会直接 ImportError，而不是被 mock 静默放行。
+    utils_pkg = _stub("utils")
+    url_safety = _stub("utils.url_safety", is_safe_url=_is_safe_url)
+    utils_pkg.url_safety = url_safety
     website_policy = _stub("tools.website_policy", check_website_access=_check_website_access)
-    interrupt = _stub("tools.interrupt", is_interrupted=_is_interrupted)
+    context = _stub("tools.context", is_interrupted=_is_interrupted)
     for name, module in (
         ("managed_tool_gateway", gateway),
         ("tool_backend_helpers", backend),
-        ("url_safety", url_safety),
         ("website_policy", website_policy),
-        ("interrupt", interrupt),
+        ("context", context),
     ):
         setattr(tools_pkg, name, module)
 
@@ -748,11 +763,12 @@ def test_prefix_patch_contract_drift_is_named() -> None:
 
 
 def test_gateway_preferred_but_unavailable_names_real_cause() -> None:
-    """MEDIUM-4：use_gateway 真值 + 直连配置齐全时，不能提示去设 key/url。"""
+    """MEDIUM-4：``"nous"`` 选择（含旧 ``use_gateway: true`` 映射）+ 直连配置齐全时，
+    网关不可用不能叫用户去设 key/url，必须点名网关选择这个真实原因。"""
     _reset()
     provider = _load_provider()
     BEHAVIOR["env"] = {"FIRECRAWL_API_URL": "http://host:9801/firecrawl"}
-    BEHAVIOR["prefers_gateway"] = True
+    BEHAVIOR["web_selection"] = "nous"
     BEHAVIOR["managed_gateway"] = None
 
     try:
@@ -763,7 +779,53 @@ def test_gateway_preferred_but_unavailable_names_real_cause() -> None:
         raise AssertionError("网关不可用时必须抛 ValueError")
 
     assert "use_gateway" in message, message
+    assert "nous" in message, message
     assert "Set FIRECRAWL_API_KEY" not in message, message
+
+
+def test_gateway_selection_is_per_capability() -> None:
+    """内核选择按能力分：search 直连、extract 走网关时，两个能力各走各的路。
+
+    这是 ``prefers_gateway`` 的复合等价（``read_web_capability_selection``）
+    与旧的单点 ``use_gateway`` 语义的差别所在，必须锁住：``_scrape_once``
+    传 ``"extract"``、``search()`` 传 ``"search"``，传错任何一个都会被本例抓到。
+    """
+    _reset()
+    provider = _load_provider()
+    BEHAVIOR["env"] = {"FIRECRAWL_API_URL": "http://host:9801/firecrawl"}
+    BEHAVIOR["web_selection_by_capability"] = {"search": None, "extract": "nous"}
+    BEHAVIOR["managed_gateway"] = types.SimpleNamespace(
+        nous_user_token="gateway-token",
+        gateway_origin="https://gateway.example",
+    )
+
+    provider._get_firecrawl_client("search")
+    provider._get_firecrawl_client("extract")
+
+    assert len(_FakeFirecrawl.instances) == 2, _FakeFirecrawl.instances
+    direct, managed = _FakeFirecrawl.instances
+    assert direct.kwargs.get("api_url") == "http://host:9801/firecrawl", direct.kwargs
+    assert "api_key" not in direct.kwargs, direct.kwargs
+    assert managed.kwargs.get("api_url") == "https://gateway.example", managed.kwargs
+    assert managed.kwargs.get("api_key") == "gateway-token", managed.kwargs
+
+
+def test_interrupted_short_circuits_search_and_extract() -> None:
+    """``tools.context.is_interrupted`` 为真时两条入口都必须短路，不建客户端、不 scrape。"""
+    _reset()
+    provider = _load_provider()
+    BEHAVIOR["interrupted"] = True
+    BEHAVIOR["scrape"] = _shape(url="https://example.com/", status_code=200)
+
+    search_result = provider.FirecrawlWebSearchProvider().search("q")
+    assert search_result == {"success": False, "error": "Interrupted"}, search_result
+
+    entries = _extract(provider, ["https://example.com/a", "https://example.com/b"])
+    assert entries == [
+        {"url": "https://example.com/a", "error": "Interrupted", "title": ""},
+        {"url": "https://example.com/b", "error": "Interrupted", "title": ""},
+    ], entries
+    assert _FakeFirecrawl.instances == [], _FakeFirecrawl.instances
 
 
 def test_none_title_and_content_become_empty_strings() -> None:
@@ -818,6 +880,8 @@ TESTS: tuple[Callable[[], None], ...] = (
     test_prefix_patch_ineffective_is_reported_at_warning,
     test_prefix_patch_contract_drift_is_named,
     test_gateway_preferred_but_unavailable_names_real_cause,
+    test_gateway_selection_is_per_capability,
+    test_interrupted_short_circuits_search_and_extract,
     test_none_title_and_content_become_empty_strings,
     test_setup_schema_points_at_selfhosted_entry,
 )

@@ -237,6 +237,14 @@ _NON_CONFIG_SUBSTR_EXTS = (
 # 被 write_file 覆盖，全部保护形同虚设。改插件走 workspace 开发 + deploy.py
 # 部署（部署命令文本不含受保护路径字面量，通道不受影响）。
 _PLUGIN_CODE_EXTS = (".py", ".yaml", ".yml")
+# 规则源文件精确保护（用户需求：agent-core-rules 的唯一规则源不得随意改写）：
+# 互证关系——agent-core-rules/__init__.py 的 RULES_BY_PROFILE["default"] 写死同一
+# 路径（D:\myagent\workspace\rules\.hermes.md）；该映射变更时本常量须同步变更，
+# 禁止只改一处。本常量为 _normalize_path 归一化后形态（小写、正斜杠），与
+# _is_protected_config 入参 norm 口径一致；仅精确相等命中，禁止子串/后缀/目录
+# 宽匹配（不扩大到整个 rules/ 目录）。此文件在 HERMES_HOME 之外且为 .md，
+# 不走下方 home 前缀与 _NON_CONFIG_SUBSTR_EXTS 口径，故须独立精确分支。
+_RULES_HERMES_MD_NORM = "d:/myagent/workspace/rules/.hermes.md"
 
 
 def _is_protected_config(norm_target: str) -> bool:
@@ -244,6 +252,8 @@ def _is_protected_config(norm_target: str) -> bool:
     + 目标为配置文件（扩展名 yaml/yml/json 或文件名含 config 或 .env 系列）。
     前缀拼接 / 前缀比对 / 文件名提取统一使用正斜杠常量 _SEP，禁用 os.sep。"""
     norm_target = _protect_view_norm(norm_target)   # R16：段锚定归一入既有面判定
+    if norm_target == _RULES_HERMES_MD_NORM:
+        return True                              # 规则源精确分支（见常量注释）
     home = _hermes_home()
     if norm_target == home:                      # 指向目录本身：非内容写入
         return False

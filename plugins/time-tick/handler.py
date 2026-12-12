@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 _hermes_now: Callable[[], datetime] | None
 try:  # 宿主提供 hermes_time 时跟随其配置时区；缺模块/导入失败均降级
-    from hermes_time import now as _hermes_now  # type: ignore
+    from hermes_time import now as _hermes_now
 except Exception:
     _hermes_now = None
 

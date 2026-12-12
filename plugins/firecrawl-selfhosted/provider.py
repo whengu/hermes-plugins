@@ -11,8 +11,9 @@ tools/web_tools.py:
     module), so the legacy ``patch("tools.web_tools.Firecrawl")`` target
     cannot reach this proxy — tests of this fork must patch this module.
   - :func:`_get_firecrawl_client` with direct + managed-gateway dual
-    mode, controlled by ``web.use_gateway`` config when both are
-    configured.
+    mode, controlled by the web selection for the capability at hand
+    (``"nous"``, including its legacy ``web.use_gateway`` spelling) when
+    both are configured. See :func:`_prefers_gateway`.
   - :func:`check_firecrawl_api_key` — reached only through this
     plugin's provider registration. ``tools.web_tools`` keeps a
     same-named module-level import, but it binds the *upstream bundled*
@@ -104,6 +105,11 @@ from their real homes (``tools.managed_tool_gateway`` /
 ``tools.tool_backend_helpers``, mirroring upstream
 plugins/web/firecrawl/provider.py), and the Firecrawl client cache moved
 from the shared ``tools.web_tools`` slots onto this module.
+Kernel-drift fix: ``is_safe_url`` moved to ``utils.url_safety`` (the
+``tools.url_safety`` shim forwards dynamically, so static checkers cannot
+see the symbol there), ``is_interrupted`` moved to ``tools.context``, and
+``tool_backend_helpers.prefers_gateway`` was removed — its decision is now
+the composite in :func:`_prefers_gateway` (see there for the basis).
 """
 
 from __future__ import annotations
@@ -118,7 +124,12 @@ from urllib.parse import urlparse
 from agent.web_search_provider import WebSearchProvider
 from tools import managed_tool_gateway as _gateway
 from tools import tool_backend_helpers as _backend_helpers
-from tools.url_safety import is_safe_url
+# SSRF gate home: ``utils.url_safety.is_safe_url`` (same import as upstream
+# plugins/web/firecrawl/provider.py). ``tools.url_safety`` is now a generated
+# shim that forwards dynamically, so checkers report the symbol as unknown
+# there; importing the real home keeps the exact kernel implementation —
+# no local re-implementation, so redirect SSRF semantics cannot drift down.
+from utils.url_safety import is_safe_url
 from tools.website_policy import check_website_access
 
 logger = logging.getLogger(__name__)
@@ -405,12 +416,35 @@ def _build_firecrawl_client(kwargs: Dict[str, str], client_config: tuple) -> Any
     return client
 
 
-def _get_firecrawl_client() -> Any:
+def _prefers_gateway(capability: Optional[str] = None) -> bool:
+    """Whether *capability* is configured to route via the Nous Tool Gateway.
+
+    Basis: the kernel removed ``tool_backend_helpers.prefers_gateway`` — no
+    symbol of that name exists in the new ``tools/tool_backend_helpers.py``.
+    The bundled upstream provider makes this same decision through the
+    selection readers instead (``plugins/web/firecrawl/provider.py``):
+    ``read_web_capability_selection(capability) == NOUS_MANAGED_PROVIDER``.
+    That composite is the exact equivalent here, not a silent degradation:
+    ``read_selection("web")`` maps the legacy ``web.use_gateway: true`` to
+    ``"nous"`` just as the old helper read it, and
+    ``read_web_capability_selection`` additionally honours the per-capability
+    ``web.search_backend`` / ``web.extract_backend`` pins (``"nous"`` = managed,
+    any other name = direct) before falling back to the shared selection.
+    """
+    return (
+        _backend_helpers.read_web_capability_selection(capability)
+        == _backend_helpers.NOUS_MANAGED_PROVIDER
+    )
+
+
+def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
     """Get or create the cached Firecrawl client.
 
-    When ``web.use_gateway`` is set in config, the managed Tool Gateway is
-    preferred even if direct Firecrawl credentials are present. Otherwise
-    direct Firecrawl takes precedence when explicitly configured.
+    When the web selection for *capability* is the Nous managed gateway
+    (``"nous"`` — stored directly or via the legacy ``web.use_gateway: true``),
+    the managed Tool Gateway is preferred even if direct Firecrawl credentials
+    are present. Otherwise direct Firecrawl takes precedence when explicitly
+    configured.
 
     Raises ValueError when neither path is usable.
 
@@ -419,11 +453,12 @@ def _get_firecrawl_client() -> Any:
     section header) — a deliberate divergence from upstream's shared
     :mod:`tools.web_tools` slots; see the rationale there. Gateway/direct
     helpers come from their real homes: :mod:`tools.tool_backend_helpers`
-    (``prefers_gateway``) and :mod:`tools.managed_tool_gateway`
+    (``read_web_capability_selection`` / ``NOUS_MANAGED_PROVIDER`` via
+    :func:`_prefers_gateway`) and :mod:`tools.managed_tool_gateway`
     (``resolve_managed_tool_gateway``, ``read_nous_access_token``).
     """
     direct_config = _get_direct_firecrawl_config()
-    if direct_config is not None and not _backend_helpers.prefers_gateway("web"):
+    if direct_config is not None and not _prefers_gateway(capability):
         kwargs, client_config = direct_config
     else:
         managed_gateway = _gateway.resolve_managed_tool_gateway(
@@ -434,16 +469,21 @@ def _get_firecrawl_client() -> Any:
                 "Firecrawl client initialization failed: "
                 "missing direct config and tool-gateway auth."
             )
-            # ``web.use_gateway`` truthy overrides a perfectly good direct config, so the
-            # generic "set FIRECRAWL_API_KEY / FIRECRAWL_API_URL" text would send the user
-            # to re-check settings that are already correct. Name the real cause instead.
+            # A managed (``nous``) selection overrides a perfectly good direct
+            # config, so the generic "set FIRECRAWL_API_KEY / FIRECRAWL_API_URL"
+            # text would send the user to re-check settings that are already
+            # correct. Name the real cause instead. ``web.use_gateway: true``
+            # is the legacy spelling of the same selection.
             if direct_config is not None:
                 raise ValueError(
                     "Firecrawl is configured for the Nous Tool Gateway "
-                    "(web.use_gateway: true) but the gateway is not available "
+                    "(web selection is 'nous' — legacy web.use_gateway: true, "
+                    "or web.backend / web.search_backend / web.extract_backend: "
+                    "nous) but the gateway is not available "
                     "(not entitled, not logged in, or unreachable). Set "
-                    "web.use_gateway: false to use the direct self-hosted "
-                    "FIRECRAWL_API_URL, or finish the Nous login."
+                    "web.use_gateway: false (and the web backend selection) to "
+                    "use the direct self-hosted FIRECRAWL_API_URL, or finish "
+                    "the Nous login."
                 )
             _raise_web_backend_configuration_error()
 
@@ -592,7 +632,7 @@ def _scrape_once(url: str, formats: List[str]) -> Any:
     would do that work on the event-loop thread, outside the wait budget, and
     stall every other task in the process.
     """
-    return _get_firecrawl_client().scrape(
+    return _get_firecrawl_client("extract").scrape(
         url=url,
         formats=formats,
         # Server-side execution deadline, milliseconds (SDK contract). Without it
@@ -759,7 +799,9 @@ class FirecrawlWebSearchProvider(WebSearchProvider):
         envelope. Only in-flight errors are caught and surfaced as
         ``{"success": False, "error": ...}``.
         """
-        from tools.interrupt import is_interrupted
+        # ``tools.interrupt`` was retired; ``is_interrupted`` now lives in
+        # ``tools.context`` (same lazy import as upstream's firecrawl provider).
+        from tools.context import is_interrupted
 
         if is_interrupted():
             return {"success": False, "error": "Interrupted"}
@@ -771,7 +813,7 @@ class FirecrawlWebSearchProvider(WebSearchProvider):
         # used to escape as a bare ``AttributeError`` with no relation to the actual cause;
         # surface that as a structured failure instead.
         try:
-            client = _get_firecrawl_client()
+            client = _get_firecrawl_client("search")
         except (AttributeError, RuntimeError) as config_exc:
             logger.warning("Firecrawl client unavailable: %s", config_exc)
             return {
@@ -807,7 +849,7 @@ class FirecrawlWebSearchProvider(WebSearchProvider):
         (timeout, SSRF block, scrape error, policy block) become items
         with an ``error`` field rather than raising.
         """
-        from tools.interrupt import is_interrupted as _is_interrupted
+        from tools.context import is_interrupted as _is_interrupted
 
         if _is_interrupted():
             return [{"url": u, "error": "Interrupted", "title": ""} for u in urls]

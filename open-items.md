@@ -275,7 +275,7 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 | REPO-3 | 测试门禁存在两类失真：永久 SKIP 却 exit 0 的假绿灯；把"环境不适用"当 FAIL 的假红（terminal-path-isolation 已遇到） | **DONE** | 口径统一：`--tests` 0=通过 / 1=失败 / 2=不适用；SKIP 必须显式且计入统计；reviewer 首轮抓到 `_PASS_MARKER` 缺 `re.MULTILINE` 造成"SKIP 后 exit 0 被判 PASS"，已修并用探针复验四种组合 |
 | REPO-4 | `plugins/write-guard/reviews/` 231 个历史文件混装结论与过程 | DONE | 已清理为 39 份结论文档 + 176 个删除（未 commit） |
 | REPO-5 | 文档文件名带日期、`design-20260917.md` 散落在插件根、文档骨架不统一 | DONE | 15 个文档改为主题命名（对照见下方「文档改名对照」）；`design-20260917.md` 上轮已整体移入 `dev-tools/legacy/`，本轮改名 `design-initial-draft.md`；骨架统一为 `design/` + `requirements/` + `reviews/`（write-guard 的评审在 `dev-tools/reviews/`），无文档的插件不建空目录；根 README 插件清单/目录树已与现状对齐 |
-| REPO-6 | 7 个插件的修复全部未部署、未 commit；`git status` 为 176 D + 29 M + 9 ?? | OPEN | 等全部复核 PASS 后由用户决定提交与部署 |
+| REPO-6 | 7 个插件的修复全部未部署、未 commit；`git status` 为 176 D + 29 M + 9 ?? | **DONE** | 已提交（`910481c`、`f245dbc` 等）并部署到 default profile（11-09 网关验证）；本轮 Dec 复审的后续改动见第 15 节 |
 
 ### 文档改名对照（REPO-5）
 
@@ -307,7 +307,7 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 
 证据：`path-injection-plugin.md`
 
-**当前状态：开发中，未部署。** 源码在 `plugins/terminal-path-isolation/`（TPI-3 已实现，测试 70 通过 / 0 失败 / 1 显式 SKIP）；部署目录与 `plugins.enabled` 条目按「验收 PASS 之后才部署」的流程撤回（**不是放弃开发**）。剩余：TPI-4/TPI-6（部署顺序与配置约束）、TPI-7（巡检 cron，等定稿）。
+**当前状态：已部署（default profile，`plugins.enabled` 已启用，11-09 网关重启验证接管）。** Dec 复审确认部署副本的后续演进（PM 多代 environments 根识别 + PYTHONPATH 剥离）已回灌源码并补齐测试（113 通过，见第 15 节）。剩余：TPI-4/TPI-6（部署顺序与配置约束）、TPI-7（巡检 cron，等定稿）；源码补丁撤除仍待插件稳定运行后按既定顺序执行。
 
 | ID | 问题 | 状态 |
 |---|---|---|
@@ -328,7 +328,7 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 | SPEC-1 修法确认 | 采用「运行时接管 `_plugin_session_info` + `profile_resolved`」；若你更倾向改内核加字段，需要另行授权 |
 | SPEC-2 文档修订许可 | 按"改文档 = 改规格"流程，修 `design/design-guard-d-fp.md` 与对应 requirement，需你确认修订方向 |
 | mcp-reload 上线 | 代码与文档已闭合（独立复核 + 复核中补修 6 项），但仍缺真网关证据；启用需你部署 + 重启 + 隔离 profile 验证；另需确认 `expected_zero_tool_servers` 生产取值 |
-| 全部部署与 commit | 当前 176 D + 29 M + 9 ?? 均未提交；部署与重启由你执行 |
+| 全部部署与 commit | 已执行：修复批次已提交（`910481c`、`f245dbc`）并部署（11-09）；Dec 复审轮改动在本轮提交（见第 15 节）。后续部署同步与重启仍按流程由用户执行重启 |
 
 ---
 
@@ -400,9 +400,9 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 
 ---
 
-## 14. api-transient-retry（新增插件，未部署）
+## 14. api-transient-retry（新增插件，已部署）
 
-**状态：代码与复核已完成，未部署。** 19/19 测试（系统 python + Hermes venv 各一遍）、`selfcheck --tests` 0 诊断、reviewer PASS-WITH-FINDINGS。
+**状态：已部署到 default profile 并已启用（11-09 网关验证加载）。** 19/19 测试（系统 python + Hermes venv 各一遍）、`selfcheck --tests` 0 诊断、reviewer PASS-WITH-FINDINGS。
 
 **要解决的问题**：内核把 HTTP 401/403 判成凭据问题且 `retryable=False`
 （`agent/error_classifier.py`：`_ABORT_FALLBACK = {"retryable": False, ...}`、
@@ -444,4 +444,24 @@ MEDIUM-6/7 初版缺口在复核中补修（加载期 `import + getattr` 符号�
 
 **验证**：`python test_handler.py` 19/19（venv 与系统 python 均全绿，含内核契约用例）；
 `python selfcheck.py --tests api-transient-retry` → ty 0 / pyright 0、测试门禁 PASS。
-**状态：源码已就绪，未部署、未重启、未 commit。**
+**状态：已部署并启用（见上）。**
+
+---
+
+## 15. Dec 复审轮（部署副本回灌、内核漂移适配、规则源保护、独立 CODE_REVIEW）
+
+背景：11-09 部署后，部署副本又产生两处领先演进，源码与部署不一致；同时新内核（install 环境 `fdefcb8…`）漂移使门禁大面积失效。本轮按「源码唯一源」回灌、修复、独立复核收敛。
+
+| 项 | 内容 | 状态 |
+|---|---|---|
+| 回灌 | `agent-core-rules/__init__.py`（`_raise_kernel_section_caps` 双模块放宽 section 预算）与 `terminal-path-isolation/handler.py`（PM 多代 roots + PYTHONPATH 剥离）从部署副本回灌源码（先备份 Nov 版 `.nov9`），回灌后以测试对齐新语义 | DONE |
+| terminal-path-isolation | 测试对齐新 handler（92→113 条，含 facts/双 TTL/PYTHONPATH 覆盖）+ 三处硬化（facts 非字符串条目不外抛、install 对 PYTHONPATH 安装失败补装、PM 缓存按 homes 键控） | DONE，独立复核 PASS |
+| agent-core-rules | 两条环境依赖用例改临时文件隔离（双解释器 35/35）+ `_raise_kernel_section_caps` 新增 3 条覆盖与变异验证 | DONE，独立复核 PASS |
+| firecrawl / searchapi | 适配新内核符号：`is_safe_url`（utils/url_safety）、`is_interrupted`（tools/context）、per-capability gateway 选择；SSRF 复检未弱化 | DONE，独立复核 PASS |
+| toast-notify | `windows_toasts` 改动态导入消除静态假诊断（19/19）；部署目录已移除、config disabled，保持现状不重新启用 | DONE（源码），独立复核 PASS |
+| mcp-reload | 符号迁移到新内核 MCP 架构（manager/runtime/auth/tool_snapshot + MCPRuntimeStore 适配）、contract 测试 SKIP 改 exit 2。仍未部署；真网关运行期证据仍 **BLOCKED**（需部署+重启授权） | 代码层 DONE，独立复核 PASS（代码层）；上线 BLOCKED |
+| time-tick | 测试改 unittest 可脚本运行形态（14 条双解释器真跑）、删 handler 未用 ignore，静态 0 诊断 | DONE，独立复核 PASS |
+| write-guard 规则源保护 | `workspace\rules\.hermes.md` 纳入受保护配置面：写入 approve（精确匹配 + 目录落位全枚举）、读取放行；独立复核打回 3 处绕过（GNU `--target` 前缀缩写、`shutil.copy` 目录落位、PS `Move-Item`/`Rename-Item`）已修复并新增 TC-RULES-21..42（总数 550），复审见当轮结论 | DONE |
+| 独立 CODE_REVIEW | 主线新派只读 reviewer 逐插件审未提交 diff（不复用实现者自派复核），8 插件最终全 PASS 后才进入部署/提交 | DONE |
+
+遗留（本轮不处理）：PATH 源码补丁撤除（待插件稳定运行后按既定顺序）；`hermes update` 未收尾（旧 install `charset_normalizer` 文件占用，待用户决定）；firecrawl FC-NEW-1 内核 keyless rescue 缺口（插件不可修，仅声明边界）。

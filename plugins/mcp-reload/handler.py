@@ -19,7 +19,7 @@
    WARNING 要求人工介入，把「每 5 分钟自伤」变成一次明确上报。
 
 核心事实（符号引用，行号会漂移）：
-- 丢工具指纹取自 ``tools.mcp_tool_discovery.get_mcp_status()`` 的 ``status``/``tools``
+- 丢工具指纹取自 ``tools.mcp.manager.get_mcp_status()`` 的 ``status``/``tools``
   （``status`` 由 ``session is not None`` 决定，``tools`` 来自 ``_registered_tool_names``）。
 - 唯一拿得到 runner 的插件入口：``pre_gateway_dispatch`` hook（传 ``gateway=self``）；
   ``gateway._execute_mcp_reload(event)`` 即官方 /reload-mcp 全量链路：
@@ -165,11 +165,11 @@ def _probe_symbol(module_name: str, attr: str) -> Any:
 
 
 _CORE_SYMBOLS = (
-    ("tools.mcp_tool_discovery", "get_mcp_status"),
-    ("tools.mcp_tool_lifecycle", "shutdown_mcp_servers"),
-    ("tools.mcp_tool_agent", "reprobe_tool_availability"),
-    ("tools.mcp_tool_discovery", "discover_mcp_tools"),
-    ("tools.mcp_oauth", "suppress_interactive_oauth"),
+    ("tools.mcp.manager", "get_mcp_status"),
+    ("tools.mcp.runtime", "shutdown_mcp_servers"),
+    ("agent.tool_snapshot", "reprobe_tool_availability"),
+    ("tools.mcp.manager", "discover_mcp_tools"),
+    ("tools.mcp.auth.flows", "suppress_interactive_oauth"),
 )
 
 
@@ -225,12 +225,12 @@ def _validate_entries(entries: Any) -> Optional[str]:
 # 2. 检测（R1）：只读快照 + 基线 + 连续采样确认
 # ---------------------------------------------------------------------------
 def _get_status() -> List[dict]:
-    """只读状态快照：``tools.mcp_tool_discovery.get_mcp_status``（只读缓存，不碰连接）。
+    """只读状态快照：``tools.mcp.manager.get_mcp_status``（只读缓存，不碰连接）。
 
     延迟导入：handler 在网关进程内被 importlib 加载，tools 包在进程启动时才可用；
     独立 getter 也便于测试替换为 mock。
     """
-    from tools.mcp_tool_discovery import get_mcp_status
+    from tools.mcp.manager import get_mcp_status
 
     return get_mcp_status()
 
@@ -906,24 +906,24 @@ def _degraded_three_step(gateway: Any, event: Any) -> Optional[str]:
 # 7. 降级三步的模块级间接层（延迟导入 + 测试可替换）
 # ---------------------------------------------------------------------------
 def _get_shutdown() -> Any:
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
 
     return shutdown_mcp_servers
 
 
 def _get_reprobe() -> Any:
-    from tools.mcp_tool_agent import reprobe_tool_availability
+    from agent.tool_snapshot import reprobe_tool_availability
 
     return reprobe_tool_availability
 
 
 def _get_discover() -> Any:
-    from tools.mcp_tool_discovery import discover_mcp_tools
+    from tools.mcp.manager import discover_mcp_tools
 
     return discover_mcp_tools
 
 
 def _get_suppress_oauth() -> Any:
-    from tools.mcp_oauth import suppress_interactive_oauth
+    from tools.mcp.auth.flows import suppress_interactive_oauth
 
     return suppress_interactive_oauth

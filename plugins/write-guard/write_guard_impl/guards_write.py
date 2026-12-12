@@ -12,6 +12,8 @@ from .judging import (
     _judge_terminal,
 )
 from .paths import (
+    _RULES_HERMES_MD_NORM,
+    _approve_result,
     _config_block_result,
     _is_protected_config,
     _normalize_path,
@@ -67,12 +69,18 @@ def _judge_path_param(path, tool_name, task_id=""):
     逻辑（避免与 Hermes 实现漂移及潜在 IO，保持 NFR-05 纯内存）。
 
     用户决策（2026-09-21）：文件编辑工具直接编辑受保护配置文件 → block（直接
-    截断，不进审批门），提示必须按 skill 流程操作。terminal/execute_code 的
-    配置写保护仍走 approve（弹卡）。"""
+    截断，不进审批门），提示必须按 skill 流程操作；规则源 rules/.hermes.md
+    精确匹配例外走 approve（_RULES_HERMES_MD_NORM）——须能经用户审批放行授权
+    修订，不得硬拦死。terminal/execute_code 的配置写保护仍走既有分流（规则源
+    在 _config_write_disposition / _judge_execute_code 内同口径转 approve）。"""
     if not isinstance(path, str) or not path.strip():
         return None
     norm = _normalize_path(path)
     if norm is not None and _is_protected_config(norm):
+        if norm == _RULES_HERMES_MD_NORM:
+            logger.warning("write-guard: 拦截 %s（task=%s）— 写入规则源 %s（转人工审批）",
+                           tool_name, task_id, norm)
+            return _approve_result(tool_name, path, norm)
         # L-4：A 面命中必须有 WARNING（block 直接截断、痕迹最重，旧实现全程无日志，
         # logging.level 为 WARNING 时验收看不到这次拦截）。
         logger.warning("write-guard: 拦截 %s（task=%s）— 直接编辑受保护配置 %s",
